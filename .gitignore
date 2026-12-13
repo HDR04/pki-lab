@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Private keys and sensitive material
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Generated certificates and CA databases
+*.crt
+*.cer
+*.csr
+*.crl
+index.txt*
+serial*
+newcerts/
+private/

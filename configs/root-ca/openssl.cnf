@@ -1,0 +1,41 @@
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = /root/pki
+certs             = $dir/certs
+crl_dir           = $dir/crl
+new_certs_dir     = $dir/newcerts
+database          = $dir/database/index.txt
+serial            = $dir/database/serial
+private_key       = $dir/private/ca.key
+certificate       = $dir/certs/ca.crt
+default_crl_days  = 30
+copy_extensions   = none
+
+default_md        = sha256
+default_days      = 3650
+policy            = policy_strict
+email_in_dn       = no
+unique_subject    = no
+
+[ policy_strict ]
+commonName        = supplied
+organizationName  = optional
+
+[ req ]
+default_bits       = 4096
+default_md         = sha256
+prompt             = no
+distinguished_name = req_distinguished_name
+x509_extensions    = v3_ca
+
+[ req_distinguished_name ]
+CN = PKI Lab Root CA
+O  = PKI Lab
+
+[ v3_ca ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+basicConstraints       = critical, CA:true, pathlen:1
+keyUsage               = critical, keyCertSign, cRLSign
