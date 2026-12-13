@@ -1,0 +1,43 @@
+@startuml
+title TLS Server Authentication - PKI Certificate Validation
+
+actor Client
+participant Server
+participant "Intermediate CA" as ICA
+participant "Root CA" as RCA
+
+note over Client
+  Already trusts Root CA certificate
+  (installed as a trust anchor)
+end note
+
+Client -> Server: Initiate TLS connection
+Server -> Client: Send serv_crt + inter_crt
+
+== Certificate chain validation ==
+
+Client -> Client: Verify serv_crt signature\nusing Intermediate public key
+
+Client -> Client: Verify inter_crt signature\nusing Root public key
+
+Client -> Client: Check Root CA against\ntrusted root certificate store
+
+Client -> Client: Check validity dates,\nSAN hostname, key usage,\nCA constraints and revocation policy
+
+alt Certificate chain and identity valid
+    == Proof of private-key possession ==
+    Server -> Client: CertificateVerify\n(signature using server private key)
+    Client -> Client: Verify CertificateVerify\nusing server public key
+
+    alt Proof valid
+        Client -> Server: Continue TLS handshake
+        Client -> Server: Encrypted application traffic
+    else Proof invalid
+        Client -> Server: Abort TLS handshake
+    end
+else Certificate validation failed
+    Client -> Server: Abort TLS handshake
+end
+
+@enduml
+

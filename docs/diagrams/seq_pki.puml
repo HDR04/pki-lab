@@ -1,0 +1,60 @@
+@startuml
+title PKI Certificate Issuance - Root CA -> Intermediate CA -> Server
+
+participant Server
+participant "Intermediate CA" as ICA
+participant "Root CA" as RCA
+
+== Intermediate CA setup ==
+
+ICA -> ICA: Generate Intermediate private/public key pair
+ICA -> ICA: Create Intermediate CSR
+note right of ICA
+  CSR contains:
+  - Intermediate public key
+  - Requested identity
+  - CSR signature using Intermediate private key
+end note
+
+ICA -> RCA: Send Intermediate CSR
+
+RCA -> RCA: Verify CSR signature
+RCA -> RCA: Validate requested identity and CA constraints
+RCA -> RCA: Create Intermediate certificate
+RCA -> RCA: Sign certificate using Root private key
+
+RCA --> ICA: Return signed Intermediate certificate
+
+== Server certificate issuance ==
+
+Server -> Server: Generate Server private/public key pair
+Server -> Server: Create Server CSR
+note right of Server
+  CSR contains:
+  - Server public key
+  - Requested identity
+  - CSR signature using Server private key
+end note
+
+Server -> ICA: Send Server CSR
+
+ICA -> ICA: Verify CSR signature
+ICA -> ICA: Validate requested identity and extensions
+ICA -> ICA: Create Server certificate
+ICA -> ICA: Sign certificate using Intermediate private key
+
+ICA --> Server: Return signed Server certificate
+
+== Result ==
+
+note over Server, RCA
+  Certificate chain:
+
+  Server certificate
+       ↓ signed by
+  Intermediate CA certificate
+       ↓ signed by
+  Root CA certificate (trust anchor)
+end note
+
+@enduml
