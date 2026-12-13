@@ -34,6 +34,7 @@ countryName_max          = 2
 organizationName         = Organization Name
 organizationName_default = PKI Lab
 commonName               = Common Name
+commonName_default       = PKI Lab Intermediate CA
 
 [ server_cert ]
 basicConstraints = CA:FALSE

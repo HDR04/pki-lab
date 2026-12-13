@@ -750,6 +750,176 @@ def init_intermediate(force=False, yes=False):
               file=sys.stderr)
         return 1
 
+def generate_intermediate_csr(force=False, yes=False):
+    if not require_root() or not require_intermediate_ca():
+        return 1
+
+    config_path = INTERMEDIATE_CONFIG_DIR / "openssl.cnf"
+    role_path = INTERMEDIATE_CONFIG_DIR / "role.conf"
+    key_path = PKI_DIR / "private" / "intermediate-ca.key"
+    csr_path = PKI_DIR / "csr" / "intermediate-ca.csr"
+    cert_path = PKI_DIR / "certs" / "intermediate-ca.crt"
+
+    # Validate configuration.
+    for path in (config_path, role_path):
+        if path.is_symlink():
+            print(f"Error: refusing to use symlink: {path}", file=sys.stderr)
+            return 1
+        if not path.is_file():
+            print(f"Error: missing configuration file: {path}",
+                  file=sys.stderr)
+            return 1
+
+    role, err = read_role_config(role_path)
+    if err or role != "intermediate":
+        print(f"Error: {err or f'expected role intermediate, found {role!r}'}",
+              file=sys.stderr)
+        return 1
+
+    # Validate the workspace.
+    problem = validate_intermediate_workspace()
+    if problem:
+        print(f"Error: workspace is not ready: {problem}. "
+              "Run 'intermediate init' first.", file=sys.stderr)
+        return 1
+
+    # Existing outputs are replaced only when explicitly requested.
+    existing = []
+    for path in (key_path, csr_path):
+        if path.is_symlink():
+            print(f"Error: refusing to overwrite symlink: {path}",
+                  file=sys.stderr)
+            return 1
+        if path.exists():
+            if not path.is_file():
+                print(f"Error: output is not a regular file: {path}",
+                      file=sys.stderr)
+                return 1
+            existing.append(path)
+
+    if existing and len(existing) != 2:
+        print("Error: only one of key/CSR exists. "
+              "Resolve the incomplete pair manually.", file=sys.stderr)
+        return 1
+
+    if existing and not force:
+        print("Error: refusing to overwrite existing Intermediate CA "
+              "key/CSR. Use --force to replace them.", file=sys.stderr)
+        return 1
+
+    if existing:
+        if not confirm_overwrite(existing, yes):
+            return 1
+        if cert_path.exists():
+            print(f"Warning: {cert_path} was issued for the old key and "
+                  "will no longer match the new one.")
+
+    temp_key = None
+    temp_csr = None
+
+    try:
+        # Temporary files next to their final locations (same filesystem).
+        fd, temp_key = tempfile.mkstemp(prefix=".ica-key-",
+                                        dir=key_path.parent)
+        os.close(fd)
+
+        fd, temp_csr = tempfile.mkstemp(prefix=".ica-csr-",
+                                        dir=csr_path.parent)
+        os.close(fd)
+
+        # Encrypted RSA-4096 private key (prompts for a passphrase).
+        print("Generating encrypted Intermediate CA private key...")
+        subprocess.run(
+            [
+                "openssl", "genpkey",
+                "-algorithm", "RSA",
+                "-aes-256-cbc",
+                "-pkeyopt", "rsa_keygen_bits:4096",
+                "-out", temp_key,
+            ],
+            check=True,
+        )
+        os.chmod(temp_key, 0o600)
+
+        # CSR (prompts for the passphrase, then for the subject).
+        print("Generating certificate signing request...")
+        subprocess.run(
+            [
+                "openssl", "req",
+                "-new",
+                "-key", temp_key,
+                "-config", str(config_path),
+                "-sha256",
+                "-out", temp_csr,
+            ],
+            check=True,
+        )
+
+        # Verify the CSR before installing anything.
+        verify = subprocess.run(
+            ["openssl", "req", "-verify", "-noout", "-in", temp_csr],
+            capture_output=True, text=True,
+        )
+        if verify.returncode != 0:
+            print("Error: generated CSR failed signature verification.",
+                  file=sys.stderr)
+            if verify.stderr.strip():
+                print(verify.stderr.strip(), file=sys.stderr)
+            return 1
+
+        subject = subprocess.run(
+            ["openssl", "req", "-in", temp_csr, "-noout",
+             "-subject", "-nameopt", "RFC2253"],
+            capture_output=True, text=True, check=True,
+        )
+        subject_line = subject.stdout.strip()
+
+        attributes = [part.strip() for part in subject_line.partition("=")[2].split(",")]
+        if not any(a.startswith("CN=") and a[3:].strip() for a in attributes):
+            print("Error: the CSR subject has no Common Name (CN).",
+                  file=sys.stderr)
+            return 1
+
+        print("CSR signature: OK")
+        print(subject_line)
+
+        os.chmod(temp_csr, 0o644)
+
+        # Install both files only now that everything succeeded.
+        os.replace(temp_key, key_path)
+        temp_key = None
+
+        os.replace(temp_csr, csr_path)
+        temp_csr = None
+
+        print("Intermediate CA key and CSR generated successfully.")
+        print(f"Private key : {key_path}")
+        print(f"CSR         : {csr_path}")
+        return 0
+
+    except subprocess.CalledProcessError as error:
+        print(f"Error: OpenSSL command failed (exit code {error.returncode}).",
+              file=sys.stderr)
+        return 1
+
+    except KeyboardInterrupt:
+        print("\nOperation interrupted.", file=sys.stderr)
+        return 1
+
+    except OSError as error:
+        print(f"Error generating Intermediate CA CSR: {error}",
+              file=sys.stderr)
+        return 1
+
+    finally:
+        # Remove temporary files after success or failure.
+        for path in (temp_key, temp_csr):
+            if path:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
 def uninstall_root(yes=False):
     if not require_root() or not require_root_ca():
         return 1
@@ -899,6 +1069,8 @@ def main():
     if args.role == "intermediate":
         if args.action == "init":
             return init_intermediate(force=args.force, yes=args.yes)
+        if args.action == "gencsr":
+            return generate_intermediate_csr(force=args.force, yes=args.yes)
 
     print(f"Error: {args.role} {args.action} is not implemented yet.")
     return 1
