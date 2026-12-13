@@ -7,6 +7,8 @@ import shutil
 import socket
 import sys
 from pathlib import Path
+import subprocess
+import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -18,6 +20,120 @@ CONFIGS = {
     "root": Path("/etc/pki-lab/root-ca/role.conf"),
     "intermediate": Path("/etc/pki-lab/intermediate-ca/role.conf"),
 }
+
+def generate_root_cert():
+    if not require_root() or not require_root_ca():
+        return 1
+
+    key_path = PKI_DIR / "private" / "ca.key"
+    cert_path = PKI_DIR / "certs" / "ca.crt"
+    config_path = CONFIG_DIR / "openssl.cnf"
+
+    # Validate the initialized workspace.
+    required_paths = [
+        PKI_DIR / "private",
+        PKI_DIR / "certs",
+        config_path,
+    ]
+
+    for path in required_paths:
+        if not path.exists():
+            print(f"Error: missing required path: {path}", file=sys.stderr)
+            return 1
+
+    # Never overwrite existing key or certificate.
+    for path in (key_path, cert_path):
+        if path.exists() or path.is_symlink():
+            print(f"Error: refusing to overwrite: {path}", file=sys.stderr)
+            return 1
+
+    temp_key = None
+    temp_cert = None
+
+    try:
+        # Create temporary output files.
+        fd, temp_key = tempfile.mkstemp(
+            prefix=".ca-key-",
+            dir=key_path.parent,
+        )
+        os.close(fd)
+
+        fd, temp_cert = tempfile.mkstemp(
+            prefix=".ca-cert-",
+            dir=cert_path.parent,
+        )
+        os.close(fd)
+
+        # Generate an encrypted RSA-4096 private key.
+        print("Generating encrypted Root CA private key...")
+        subprocess.run(
+            [
+                "openssl", "genpkey",
+                "-algorithm", "RSA",
+                "-aes-256-cbc",
+                "-pkeyopt", "rsa_keygen_bits:4096",
+                "-out", temp_key,
+            ],
+            check=True,
+        )
+
+        os.chmod(temp_key, 0o600)
+
+        # Generate the self-signed Root CA certificate.
+        print("Generating self-signed Root CA certificate...")
+        subprocess.run(
+            [
+                "openssl", "req",
+                "-config", str(config_path),
+                "-key", temp_key,
+                "-new",
+                "-x509",
+                "-days", "3650",
+                "-sha256",
+                "-extensions", "v3_ca",
+                "-out", temp_cert,
+            ],
+            check=True,
+        )
+
+        os.chmod(temp_cert, 0o644)
+
+        # Move generated files into their final locations.
+        os.replace(temp_key, key_path)
+        temp_key = None
+
+        os.replace(temp_cert, cert_path)
+        temp_cert = None
+
+        print("Root CA certificate generated successfully.")
+        print(f"Private key : {key_path}")
+        print(f"Certificate : {cert_path}")
+
+        return 0
+
+    except subprocess.CalledProcessError as error:
+        print(
+            f"Error: OpenSSL command failed (exit code {error.returncode}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    except (OSError, KeyboardInterrupt) as error:
+        if isinstance(error, KeyboardInterrupt):
+            print("\nOperation interrupted.", file=sys.stderr)
+        else:
+            print(f"Error generating Root CA certificate: {error}",
+                  file=sys.stderr)
+        return 1
+
+    finally:
+        # Remove temporary files after success or failure.
+        for path in (temp_key, temp_cert):
+            if path:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
 
 def read_role_config(path):
     """Return (role, error)."""
@@ -302,6 +418,8 @@ def main():
             return init_root()
         if args.action == "uninstall":
             return uninstall_root()
+        if args.action == "gencert":
+            return generate_root_cert()
 
     print(f"Error: {args.role} {args.action} is not implemented yet.")
     return 1
