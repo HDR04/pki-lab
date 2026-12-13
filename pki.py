@@ -21,7 +21,7 @@ CONFIGS = {
     "intermediate": Path("/etc/pki-lab/intermediate-ca/role.conf"),
 }
 
-def generate_root_cert():
+def generate_root_cert(force=False, yes=False):
     if not require_root() or not require_root_ca():
         return 1
 
@@ -41,11 +41,40 @@ def generate_root_cert():
             print(f"Error: missing required path: {path}", file=sys.stderr)
             return 1
 
-    # Never overwrite existing key or certificate.
+    # Existing outputs are replaced only when explicitly requested.
+    existing = []
     for path in (key_path, cert_path):
-        if path.exists() or path.is_symlink():
-            print(f"Error: refusing to overwrite: {path}", file=sys.stderr)
+        if path.is_symlink():
+            print(f"Error: refusing to overwrite symlink: {path}",
+                  file=sys.stderr)
             return 1
+        if path.exists():
+            if not path.is_file():
+                print(f"Error: output is not a regular file: {path}",
+                      file=sys.stderr)
+                return 1
+            existing.append(path)
+
+    # A partial key/certificate pair must be repaired manually; do not
+    # silently create a mismatched CA state.
+    if existing and len(existing) != 2:
+        print(
+            "Error: only one Root CA output exists. "
+            "Resolve the incomplete key/certificate pair manually.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if existing and not force:
+        print(
+            "Error: refusing to overwrite existing Root CA key/certificate. "
+            "Use --force to replace them.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if existing and not confirm_overwrite(existing, yes):
+        return 1
 
     temp_key = None
     temp_cert = None
@@ -226,7 +255,29 @@ def require_root_ca():
     return True
 
 
-def init_root():
+def confirm_overwrite(paths, yes=False):
+    """Confirm replacement of existing files; --yes skips the prompt."""
+    print("The following existing files will be overwritten:")
+    for path in paths:
+        print(f"  {path}")
+
+    if yes:
+        return True
+
+    try:
+        answer = input("Type 'yes' to continue: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nOperation cancelled.")
+        return False
+
+    if answer != "yes":
+        print("Operation cancelled.")
+        return False
+
+    return True
+
+
+def init_root(force=False, yes=False):
     if not require_root() or not require_root_ca():
         return 1
 
@@ -257,15 +308,37 @@ def init_root():
         # Deploy configuration templates without overwriting existing files.
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
+        overwrite = []
         for source in required_configs:
             destination = CONFIG_DIR / source.name
 
+            if destination.is_symlink():
+                print(f"Error: refusing to replace symlink: {destination}",
+                      file=sys.stderr)
+                return 1
+
             if destination.exists():
-                print(f"Keeping existing configuration: {destination}")
+                if not destination.is_file():
+                    print(f"Error: config destination is not a regular file: "
+                          f"{destination}", file=sys.stderr)
+                    return 1
+                if force:
+                    overwrite.append(destination)
+                else:
+                    print(f"Keeping existing configuration: {destination}")
+
+        if overwrite and not confirm_overwrite(overwrite, yes):
+            return 1
+
+        for source in required_configs:
+            destination = CONFIG_DIR / source.name
+
+            if destination.exists() and not force:
                 continue
 
             shutil.copy2(source, destination)
-            print(f"Installed configuration: {destination}")
+            action = "Updated" if destination in overwrite else "Installed"
+            print(f"{action} configuration: {destination}")
 
         # Validate deployed role configuration.
         deployed_role, err = read_role_config(CONFIG_DIR / "role.conf")
@@ -317,7 +390,7 @@ def init_root():
         print(f"Error initializing Root CA: {error}", file=sys.stderr)
         return 1
 
-def uninstall_root():
+def uninstall_root(yes=False):
     if not require_root() or not require_root_ca():
         return 1
 
@@ -343,15 +416,18 @@ def uninstall_root():
 
     print("\nThis includes private keys, certificates and CA database data.")
 
-    try:
-        answer = input("\nType 'root' to confirm: ")
-    except (EOFError, KeyboardInterrupt):
-        print("\nUninstall cancelled.")
-        return 1
+    if not yes:
+        try:
+            answer = input("\nType 'root' to confirm: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nUninstall cancelled.")
+            return 1
 
-    if answer != "root":
-        print("Uninstall cancelled.")
-        return 1
+        if answer != "root":
+            print("Uninstall cancelled.")
+            return 1
+    else:
+        print("\n--yes supplied: skipping interactive confirmation.")
 
     try:
         for target in targets:
@@ -375,38 +451,67 @@ def uninstall_root():
         return 1
 
 
+def add_common_options(parser, defaults=False):
+    """Add options accepted before or after a command."""
+    default = False if defaults else argparse.SUPPRESS
+    parser.add_argument(
+        "-f", "--force",
+        action="store_true",
+        default=default,
+        help="allow replacing existing regular output/config files",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        default=default,
+        help="skip interactive confirmation prompts",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PKI Lab management CLI"
     )
+    add_common_options(parser, defaults=True)
 
     roles = parser.add_subparsers(dest="role", required=True)
 
     # Root CA
     root = roles.add_parser("root", help="Root CA operations")
+    add_common_options(root)
     root_cmds = root.add_subparsers(dest="action", required=True)
 
-    root_cmds.add_parser("init", help="Initialize Root CA")
-    root_cmds.add_parser("uninstall", help="Remove Root CA environment")
-    root_cmds.add_parser("gencert", help="Generate Root CA certificate")
-    root_cmds.add_parser("sign", help="Sign Intermediate CA CSR")
+    for name, help_text in (
+        ("init", "Initialize Root CA"),
+        ("uninstall", "Remove Root CA environment"),
+        ("gencert", "Generate Root CA certificate"),
+        ("sign", "Sign Intermediate CA CSR"),
+    ):
+        command = root_cmds.add_parser(name, help=help_text)
+        add_common_options(command)
 
     # Intermediate CA
     intermediate = roles.add_parser(
         "intermediate",
         help="Intermediate CA operations"
     )
+    add_common_options(intermediate)
     intermediate_cmds = intermediate.add_subparsers(
         dest="action",
         required=True
     )
 
-    intermediate_cmds.add_parser("init", help="Initialize Intermediate CA")
-    intermediate_cmds.add_parser("uninstall", help="Remove Intermediate CA")
-    intermediate_cmds.add_parser("gencsr", help="Generate Intermediate CA CSR")
+    for name, help_text in (
+        ("init", "Initialize Intermediate CA"),
+        ("uninstall", "Remove Intermediate CA"),
+        ("gencsr", "Generate Intermediate CA CSR"),
+    ):
+        command = intermediate_cmds.add_parser(name, help=help_text)
+        add_common_options(command)
 
     # General environment check
-    roles.add_parser("check", help="Check current CA environment")
+    check = roles.add_parser("check", help="Check current CA environment")
+    add_common_options(check)
 
     args = parser.parse_args()
 
@@ -415,11 +520,11 @@ def main():
 
     if args.role == "root":
         if args.action == "init":
-            return init_root()
+            return init_root(force=args.force, yes=args.yes)
         if args.action == "uninstall":
-            return uninstall_root()
+            return uninstall_root(yes=args.yes)
         if args.action == "gencert":
-            return generate_root_cert()
+            return generate_root_cert(force=args.force, yes=args.yes)
 
     print(f"Error: {args.role} {args.action} is not implemented yet.")
     return 1
