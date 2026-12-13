@@ -9,12 +9,17 @@ import sys
 from pathlib import Path
 import subprocess
 import tempfile
+import stat
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 PKI_DIR = Path("/root/pki")
 CONFIG_DIR = Path("/etc/pki-lab/root-ca")
 ROOT_CONFIGS = SCRIPT_DIR / "configs" / "root-ca"
+
+INTERMEDIATE_CONFIG_DIR = Path("/etc/pki-lab/intermediate-ca")
+INTERMEDIATE_CONFIGS = SCRIPT_DIR / "configs" / "intermediate-ca"
 
 CONFIGS = {
     "root": Path("/etc/pki-lab/root-ca/role.conf"),
@@ -427,6 +432,14 @@ def require_root_ca():
 
     return True
 
+def require_intermediate_ca():
+    if socket.gethostname() != "intermediate-ca":
+        print("Error: this operation must run on the intermediate-ca VM.",
+              file=sys.stderr)
+        return False
+
+    return True
+
 
 def confirm_overwrite(paths, yes=False):
     """Confirm replacement of existing files; --yes skips the prompt."""
@@ -561,6 +574,180 @@ def init_root(force=False, yes=False):
 
     except OSError as error:
         print(f"Error initializing Root CA: {error}", file=sys.stderr)
+        return 1
+
+def validate_intermediate_workspace():
+    """Return an error string, or None if the workspace is valid."""
+    private_dirs = [
+        PKI_DIR,
+        PKI_DIR / "private",
+        PKI_DIR / "database",
+    ]
+    other_dirs = [
+        PKI_DIR / "certs",
+        PKI_DIR / "crl",
+        PKI_DIR / "csr",
+        PKI_DIR / "newcerts",
+    ]
+    files = [
+        PKI_DIR / "database" / "index.txt",
+        PKI_DIR / "database" / "serial",
+    ]
+
+    for path in private_dirs + other_dirs + files:
+        if path.is_symlink():
+            return f"symlink not allowed: {path}"
+
+    for path in private_dirs + other_dirs:
+        if not path.is_dir():
+            return f"missing directory: {path}"
+
+    for path in files:
+        if not path.is_file():
+            return f"missing file: {path}"
+
+    for path in private_dirs:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode != 0o700:
+            return f"insecure permissions {oct(mode)} on {path} (want 0o700)"
+
+    if not (PKI_DIR / "database" / "serial").read_text().strip():
+        return "serial file is empty"
+
+    return None
+
+
+def init_intermediate(force=False, yes=False):
+    if not require_root() or not require_intermediate_ca():
+        return 1
+
+    required_configs = [
+        INTERMEDIATE_CONFIGS / "openssl.cnf",
+        INTERMEDIATE_CONFIGS / "role.conf",
+    ]
+
+    # Validate source templates.
+    for path in required_configs:
+        if not path.is_file():
+            print(f"Error: missing configuration template: {path}",
+                  file=sys.stderr)
+            return 1
+
+    role, err = read_role_config(INTERMEDIATE_CONFIGS / "role.conf")
+
+    if err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    if role != "intermediate":
+        print(f"Error: expected role 'intermediate', found {role!r}",
+              file=sys.stderr)
+        return 1
+
+    # Refuse unsafe workspace paths before changing anything.
+    workspace = [
+        PKI_DIR,
+        PKI_DIR / "private",
+        PKI_DIR / "certs",
+        PKI_DIR / "crl",
+        PKI_DIR / "csr",
+        PKI_DIR / "newcerts",
+        PKI_DIR / "database",
+    ]
+
+    for path in workspace:
+        if path.is_symlink():
+            print(f"Error: refusing to use symlink: {path}", file=sys.stderr)
+            return 1
+        if path.exists() and not path.is_dir():
+            print(f"Error: not a directory: {path}", file=sys.stderr)
+            return 1
+
+    try:
+        # Deploy configuration templates; existing files are kept unless
+        # --force is given.
+        INTERMEDIATE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+        overwrite = []
+        for source in required_configs:
+            destination = INTERMEDIATE_CONFIG_DIR / source.name
+
+            if destination.is_symlink():
+                print(f"Error: refusing to replace symlink: {destination}",
+                      file=sys.stderr)
+                return 1
+
+            if destination.exists():
+                if not destination.is_file():
+                    print(f"Error: config destination is not a regular "
+                          f"file: {destination}", file=sys.stderr)
+                    return 1
+                if force:
+                    overwrite.append(destination)
+                else:
+                    print(f"Keeping existing configuration: {destination}")
+
+        if overwrite and not confirm_overwrite(overwrite, yes):
+            return 1
+
+        for source in required_configs:
+            destination = INTERMEDIATE_CONFIG_DIR / source.name
+
+            if destination.exists() and not force:
+                continue
+
+            shutil.copy2(source, destination)
+            action = "Updated" if destination in overwrite else "Installed"
+            print(f"{action} configuration: {destination}")
+
+        # Validate the deployed role configuration.
+        deployed_role, err = read_role_config(
+            INTERMEDIATE_CONFIG_DIR / "role.conf"
+        )
+
+        if err:
+            print(f"Error: deployed configuration: {err}", file=sys.stderr)
+            return 1
+
+        if deployed_role != "intermediate":
+            print(f"Error: expected deployed role 'intermediate', "
+                  f"found {deployed_role!r}", file=sys.stderr)
+            return 1
+
+        # Create the workspace; sensitive directories are created 0700.
+        PKI_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in ("private", "database"):
+            (PKI_DIR / name).mkdir(mode=0o700, exist_ok=True)
+        for name in ("certs", "crl", "csr", "newcerts"):
+            (PKI_DIR / name).mkdir(exist_ok=True)
+
+        # Also fix permissions on directories that already existed.
+        for path in (PKI_DIR, PKI_DIR / "private", PKI_DIR / "database"):
+            os.chmod(path, 0o700)
+
+        # Initialize the database without overwriting existing data.
+        index = PKI_DIR / "database" / "index.txt"
+        serial = PKI_DIR / "database" / "serial"
+
+        index.touch(exist_ok=True)
+
+        if not serial.exists():
+            serial.write_text("1000\n")
+
+        # Validate the resulting structure.
+        problem = validate_intermediate_workspace()
+        if problem:
+            print(f"Error: workspace validation failed: {problem}",
+                  file=sys.stderr)
+            return 1
+
+        print("Intermediate CA workspace initialized.")
+        print("Note: no certificate yet. It is issued later by the Root CA.")
+        return 0
+
+    except OSError as error:
+        print(f"Error initializing Intermediate CA: {error}",
+              file=sys.stderr)
         return 1
 
 def uninstall_root(yes=False):
@@ -708,6 +895,10 @@ def main():
             return sign_intermediate_csr(args.csr,
                                          force=args.force,
                                          yes=args.yes)
+
+    if args.role == "intermediate":
+        if args.action == "init":
+            return init_intermediate(force=args.force, yes=args.yes)
 
     print(f"Error: {args.role} {args.action} is not implemented yet.")
     return 1

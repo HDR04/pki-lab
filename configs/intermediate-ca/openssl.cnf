@@ -1,0 +1,41 @@
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = /root/pki
+private_key       = $dir/private/intermediate-ca.key
+certificate       = $dir/certs/intermediate-ca.crt
+database          = $dir/database/index.txt
+serial            = $dir/database/serial
+new_certs_dir     = $dir/newcerts
+crl_dir           = $dir/crl
+default_md        = sha256
+default_days      = 365
+unique_subject    = no
+policy            = policy_loose
+
+[ policy_loose ]
+countryName            = optional
+organizationName       = optional
+commonName             = supplied
+
+[ req ]
+prompt             = yes
+default_bits       = 4096
+default_md         = sha256
+distinguished_name = req_dn
+string_mask        = utf8only
+
+[ req_dn ]
+countryName              = Country Name (2 letter code)
+countryName_default      = MA
+countryName_min          = 2
+countryName_max          = 2
+organizationName         = Organization Name
+organizationName_default = PKI Lab
+commonName               = Common Name
+
+[ server_cert ]
+basicConstraints = CA:FALSE
+keyUsage         = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
