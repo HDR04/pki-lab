@@ -164,6 +164,179 @@ def generate_root_cert(force=False, yes=False):
                 except FileNotFoundError:
                     pass
 
+def sign_intermediate_csr(csr, force=False, yes=False):
+    if not require_root() or not require_root_ca():
+        return 1
+
+    csr_path = Path(csr)
+    config_path = CONFIG_DIR / "openssl.cnf"
+    role_path = CONFIG_DIR / "role.conf"
+    certs_dir = PKI_DIR / "certs"
+    db_dir = PKI_DIR / "database"
+    output_path = certs_dir / "intermediate-ca.crt"
+
+    # A. Validate the environment.
+    required_dirs = [
+        PKI_DIR,
+        PKI_DIR / "private",
+        certs_dir,
+        db_dir,
+        PKI_DIR / "newcerts",
+    ]
+    required_files = [
+        config_path,
+        role_path,
+        PKI_DIR / "private" / "ca.key",
+        certs_dir / "ca.crt",
+        db_dir / "index.txt",
+        db_dir / "serial",
+    ]
+
+    for path, is_dir in [(p, True) for p in required_dirs] + \
+                        [(p, False) for p in required_files]:
+        if path.is_symlink():
+            print(f"Error: refusing to use symlink: {path}", file=sys.stderr)
+            return 1
+        if not path.exists():
+            print(f"Error: missing required path: {path}", file=sys.stderr)
+            return 1
+        if is_dir and not path.is_dir():
+            print(f"Error: not a directory: {path}", file=sys.stderr)
+            return 1
+        if not is_dir and not path.is_file():
+            print(f"Error: not a regular file: {path}", file=sys.stderr)
+            return 1
+
+    role, err = read_role_config(role_path)
+    if err or role != "root":
+        print(f"Error: {err or f'expected role root, found {role!r}'}",
+              file=sys.stderr)
+        return 1
+
+    # B. Validate the CSR.
+    if csr_path.is_symlink():
+        print(f"Error: refusing to use symlink: {csr_path}", file=sys.stderr)
+        return 1
+    if not csr_path.exists():
+        print(f"Error: CSR not found: {csr_path}", file=sys.stderr)
+        return 1
+    if not csr_path.is_file():
+        print(f"Error: CSR is not a regular file: {csr_path}",
+              file=sys.stderr)
+        return 1
+
+    try:
+        verify = subprocess.run(
+            ["openssl", "req", "-verify", "-noout", "-in", str(csr_path)],
+            capture_output=True, text=True,
+        )
+        if verify.returncode != 0:
+            print(f"Error: invalid CSR or signature: {csr_path}",
+                  file=sys.stderr)
+            if verify.stderr.strip():
+                print(verify.stderr.strip(), file=sys.stderr)
+            return 1
+
+        subject = subprocess.run(
+            ["openssl", "req", "-in", str(csr_path), "-noout",
+             "-subject", "-nameopt", "RFC2253"],
+            capture_output=True, text=True, check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        print(f"Error: unable to read CSR subject: {error.stderr.strip()}",
+              file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"Error: unable to run openssl: {error}", file=sys.stderr)
+        return 1
+
+    print("CSR signature: OK")
+    print(subject.stdout.strip())
+
+    # C. Handle the output path.
+    if output_path.is_symlink():
+        print(f"Error: refusing to overwrite symlink: {output_path}",
+              file=sys.stderr)
+        return 1
+
+    if output_path.exists():
+        if not output_path.is_file():
+            print(f"Error: output is not a regular file: {output_path}",
+                  file=sys.stderr)
+            return 1
+        if not force:
+            print(f"Error: refusing to overwrite existing certificate: "
+                  f"{output_path}. Use --force to replace it.",
+                  file=sys.stderr)
+            return 1
+        if not confirm_overwrite([output_path], yes):
+            return 1
+        print("Note: --force replaces the file only; existing CA database "
+              "entries are kept and nothing is revoked.")
+
+    # D/E. Sign into a temporary file, then move it into place.
+    temp_cert = None
+
+    try:
+        fd, temp_cert = tempfile.mkstemp(prefix=".intermediate-",
+                                         dir=certs_dir)
+        os.close(fd)
+
+        command = [
+            "openssl", "ca",
+            "-config", str(config_path),
+            "-name", "CA_default",
+            "-extensions", "v3_intermediate_ca",
+            "-in", str(csr_path),
+            "-out", temp_cert,
+            "-notext",
+            "-md", "sha256",
+        ]
+        if yes:
+            command.append("-batch")
+
+        print("Signing CSR with the Root CA (passphrase required)...")
+        subprocess.run(command, check=True)
+
+        # If signing was declined at the prompt, OpenSSL may still exit 0
+        # without writing a certificate.
+        check = subprocess.run(
+            ["openssl", "x509", "-in", temp_cert, "-noout"],
+            capture_output=True,
+        )
+        if check.returncode != 0:
+            print("Error: no certificate was issued (signing declined?).",
+                  file=sys.stderr)
+            return 1
+
+        os.chmod(temp_cert, 0o644)
+        os.replace(temp_cert, output_path)
+        temp_cert = None
+
+        print("Intermediate CA certificate issued.")
+        print(f"Certificate : {output_path}")
+        return 0
+
+    except subprocess.CalledProcessError as error:
+        print(f"Error: OpenSSL signing failed (exit code {error.returncode}).",
+              file=sys.stderr)
+        return 1
+
+    except KeyboardInterrupt:
+        print("\nOperation interrupted.", file=sys.stderr)
+        return 1
+
+    except OSError as error:
+        print(f"Error signing CSR: {error}", file=sys.stderr)
+        return 1
+
+    finally:
+        if temp_cert:
+            try:
+                os.unlink(temp_cert)
+            except FileNotFoundError:
+                pass
+
 def read_role_config(path):
     """Return (role, error)."""
     config = configparser.ConfigParser()
@@ -488,6 +661,12 @@ def main():
         ("sign", "Sign Intermediate CA CSR"),
     ):
         command = root_cmds.add_parser(name, help=help_text)
+        if name == "sign":
+            command.add_argument(
+                "csr",
+                metavar="CSR",
+                help="path to the Intermediate CA certificate request",
+            )
         add_common_options(command)
 
     # Intermediate CA
@@ -525,6 +704,10 @@ def main():
             return uninstall_root(yes=args.yes)
         if args.action == "gencert":
             return generate_root_cert(force=args.force, yes=args.yes)
+        if args.action == "sign":
+            return sign_intermediate_csr(args.csr,
+                                         force=args.force,
+                                         yes=args.yes)
 
     print(f"Error: {args.role} {args.action} is not implemented yet.")
     return 1

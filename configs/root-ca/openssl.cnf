@@ -39,3 +39,9 @@ subjectKeyIdentifier   = hash
 authorityKeyIdentifier = keyid:always
 basicConstraints       = critical, CA:true, pathlen:1
 keyUsage               = critical, keyCertSign, cRLSign
+
+[ v3_intermediate_ca ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+basicConstraints       = critical, CA:true, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
