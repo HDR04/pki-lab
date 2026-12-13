@@ -35,16 +35,16 @@ def generate_root_cert(force=False, yes=False):
     config_path = CONFIG_DIR / "openssl.cnf"
 
     # Validate the initialized workspace.
-    required_paths = [
-        PKI_DIR / "private",
-        PKI_DIR / "certs",
-        config_path,
-    ]
+    problem = validate_root_workspace()
+    if problem:
+        print(f"Error: {problem}", file=sys.stderr)
+        return 1
 
-    for path in required_paths:
-        if not path.exists():
-            print(f"Error: missing required path: {path}", file=sys.stderr)
-            return 1
+    role, err = read_role_config(CONFIG_DIR / "role.conf")
+    if err or role != "root":
+        print(f"Error: {err or f'expected role root, found {role!r}'}",
+              file=sys.stderr)
+        return 1
 
     # Existing outputs are replaced only when explicitly requested.
     existing = []
@@ -78,8 +78,15 @@ def generate_root_cert(force=False, yes=False):
         )
         return 1
 
-    if existing and not confirm_overwrite(existing, yes):
-        return 1
+    if existing:
+        index = PKI_DIR / "database" / "index.txt"
+        if (PKI_DIR / "certs" / "intermediate-ca.crt").exists() \
+                or index.stat().st_size > 0:
+            print("Warning: certificates issued by the old Root CA key will "
+                  "not validate against the new one. CA database entries are "
+                  "kept and nothing is revoked.")
+        if not confirm_overwrite(existing, yes):
+            return 1
 
     temp_key = None
     temp_cert = None
@@ -177,40 +184,13 @@ def sign_intermediate_csr(csr, force=False, yes=False):
     config_path = CONFIG_DIR / "openssl.cnf"
     role_path = CONFIG_DIR / "role.conf"
     certs_dir = PKI_DIR / "certs"
-    db_dir = PKI_DIR / "database"
     output_path = certs_dir / "intermediate-ca.crt"
 
     # A. Validate the environment.
-    required_dirs = [
-        PKI_DIR,
-        PKI_DIR / "private",
-        certs_dir,
-        db_dir,
-        PKI_DIR / "newcerts",
-    ]
-    required_files = [
-        config_path,
-        role_path,
-        PKI_DIR / "private" / "ca.key",
-        certs_dir / "ca.crt",
-        db_dir / "index.txt",
-        db_dir / "serial",
-    ]
-
-    for path, is_dir in [(p, True) for p in required_dirs] + \
-                        [(p, False) for p in required_files]:
-        if path.is_symlink():
-            print(f"Error: refusing to use symlink: {path}", file=sys.stderr)
-            return 1
-        if not path.exists():
-            print(f"Error: missing required path: {path}", file=sys.stderr)
-            return 1
-        if is_dir and not path.is_dir():
-            print(f"Error: not a directory: {path}", file=sys.stderr)
-            return 1
-        if not is_dir and not path.is_file():
-            print(f"Error: not a regular file: {path}", file=sys.stderr)
-            return 1
+    problem = validate_root_workspace(require_ca=True)
+    if problem:
+        print(f"Error: {problem}", file=sys.stderr)
+        return 1
 
     role, err = read_role_config(role_path)
     if err or role != "root":
@@ -395,10 +375,21 @@ def detect_role():
 
     return None, None, "Unable to determine CA role"
 
-
 def check_environment():
     hostname = socket.gethostname()
     role, source, error = detect_role()
+
+    # A hostname match alone is not proof of a healthy setup.
+    if not error and source == "hostname":
+        config_path = CONFIGS[role]
+        if not config_path.is_file():
+            error = f"not initialized: missing {config_path} (run '{role} init')"
+        else:
+            configured, err = read_role_config(config_path)
+            if err:
+                error = err
+            elif configured != role:
+                error = f"{config_path} declares {configured!r}, expected {role!r}"
 
     print("PKI Environment")
     print("----------------")
@@ -448,6 +439,7 @@ def confirm_overwrite(paths, yes=False):
         print(f"  {path}")
 
     if yes:
+        print("--yes supplied: skipping confirmation.")
         return True
 
     try:
@@ -491,7 +483,8 @@ def init_root(force=False, yes=False):
         return 1
 
     try:
-        # Deploy configuration templates without overwriting existing files.
+        # Deploy configuration templates; existing files are kept unless
+        # --force is given.
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
         overwrite = []
@@ -569,12 +562,59 @@ def init_root(force=False, yes=False):
         if not serial.exists():
             serial.write_text("1000\n")
 
+        problem = validate_root_workspace()
+        if problem:
+            print(f"Error: workspace validation failed: {problem}",
+                  file=sys.stderr)
+            return 1
+
         print("Root CA workspace initialized.")
         return 0
 
     except OSError as error:
         print(f"Error initializing Root CA: {error}", file=sys.stderr)
         return 1
+
+def validate_root_workspace(require_ca=False):
+    """Return an error string, or None if the Root CA workspace is valid."""
+    private_dirs = [PKI_DIR, PKI_DIR / "private", PKI_DIR / "database"]
+    other_dirs = [PKI_DIR / "certs", PKI_DIR / "crl", PKI_DIR / "newcerts"]
+    ca_files = [PKI_DIR / "private" / "ca.key", PKI_DIR / "certs" / "ca.crt"]
+    files = [
+        CONFIG_DIR / "openssl.cnf",
+        CONFIG_DIR / "role.conf",
+        PKI_DIR / "database" / "index.txt",
+        PKI_DIR / "database" / "serial",
+    ]
+    if require_ca:
+        files += ca_files
+
+    for path in private_dirs + other_dirs + files:
+        if path.is_symlink():
+            return f"symlink not allowed: {path}"
+
+    for path in private_dirs + other_dirs:
+        if not path.exists():
+            return f"missing directory: {path}. Run 'root init' first."
+        if not path.is_dir():
+            return f"not a directory: {path}"
+
+    for path in files:
+        if not path.exists():
+            hint = "root gencert" if path in ca_files else "root init"
+            return f"missing file: {path}. Run '{hint}' first."
+        if not path.is_file():
+            return f"not a regular file: {path}"
+
+    for path in private_dirs:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode != 0o700:
+            return f"insecure permissions {oct(mode)} on {path} (want 0o700)"
+
+    if not (PKI_DIR / "database" / "serial").read_text().strip():
+        return "serial file is empty"
+
+    return None
 
 def validate_intermediate_workspace():
     """Return an error string, or None if the workspace is valid."""
@@ -874,14 +914,15 @@ def generate_intermediate_csr(force=False, yes=False):
         )
         subject_line = subject.stdout.strip()
 
-        attributes = [part.strip() for part in subject_line.partition("=")[2].split(",")]
+        print("CSR signature: OK")
+        print(subject_line)
+
+        attributes = [part.strip()
+                      for part in subject_line.partition("=")[2].split(",")]
         if not any(a.startswith("CN=") and a[3:].strip() for a in attributes):
             print("Error: the CSR subject has no Common Name (CN).",
                   file=sys.stderr)
             return 1
-
-        print("CSR signature: OK")
-        print(subject_line)
 
         os.chmod(temp_csr, 0o644)
 
@@ -935,6 +976,9 @@ def uninstall_root(yes=False):
 
         parent = target.parent
 
+        if not parent.exists() and not parent.is_symlink():
+            continue  # nothing to remove; reported as "Not found" below
+
         if parent.is_symlink() or not parent.is_dir():
             print(f"Error: invalid parent directory: {parent}",
                   file=sys.stderr)
@@ -948,16 +992,16 @@ def uninstall_root(yes=False):
 
     if not yes:
         try:
-            answer = input("\nType 'root' to confirm: ")
+            answer = input("\nType 'yes' to continue: ")
         except (EOFError, KeyboardInterrupt):
             print("\nUninstall cancelled.")
             return 1
 
-        if answer != "root":
+        if answer != "yes":
             print("Uninstall cancelled.")
             return 1
     else:
-        print("\n--yes supplied: skipping interactive confirmation.")
+        print("\n--yes supplied: skipping confirmation.")
 
     try:
         for target in targets:
@@ -1039,7 +1083,7 @@ def main():
 
     for name, help_text in (
         ("init", "Initialize Intermediate CA"),
-        ("uninstall", "Remove Intermediate CA"),
+        ("uninstall", "Remove Intermediate CA (not implemented yet)"),
         ("gencsr", "Generate Intermediate CA CSR"),
     ):
         command = intermediate_cmds.add_parser(name, help=help_text)
@@ -1072,7 +1116,8 @@ def main():
         if args.action == "gencsr":
             return generate_intermediate_csr(force=args.force, yes=args.yes)
 
-    print(f"Error: {args.role} {args.action} is not implemented yet.")
+    print(f"Error: {args.role} {args.action} is not implemented yet.",
+          file=sys.stderr)
     return 1
 
 
