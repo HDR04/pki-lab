@@ -705,12 +705,8 @@ def sign_intermediate_csr(csr, force=False, yes=False):
     return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
 
 
-def uninstall_root(yes=False):
-    if not require_root() or not require_root_ca():
-        return 1
-
-    targets = [CONFIG_DIR, PKI_DIR]
-
+def uninstall_ca(label, targets, yes=False):
+    """Remove a CA's config and workspace directories after confirmation."""
     # Validate target paths before deletion.
     for target in targets:
         if target.is_symlink():
@@ -759,13 +755,19 @@ def uninstall_root(yes=False):
             else:
                 print(f"Not found: {target}")
 
-        print("Root CA environment uninstalled.")
+        print(f"{label} environment uninstalled.")
         return 0
 
     except OSError as error:
         err(f"during uninstall: {error}", sep=" ")
         return 1
 
+
+def uninstall_root(yes=False):
+    if not require_root() or not require_root_ca():
+        return 1
+
+    return uninstall_ca("Root CA", [CONFIG_DIR, PKI_DIR], yes)
 
 # --------------------------------------------------------------------------
 # Intermediate CA
@@ -921,6 +923,13 @@ def generate_intermediate_csr(force=False, yes=False):
     return run_guarded(build, "OpenSSL command failed",
                        "generating Intermediate CA CSR", temps)
 
+
+def uninstall_intermediate(yes=False):
+    if not require_root() or not require_intermediate_ca():
+        return 1
+
+    return uninstall_ca("Intermediate CA",
+                        [INTERMEDIATE_CONFIG_DIR, PKI_DIR], yes)
 
 # --------------------------------------------------------------------------
 # Endentity
@@ -1301,7 +1310,7 @@ def build_parser():
         )),
         ("intermediate", "Intermediate CA operations", (
             ("init", "Initialize Intermediate CA"),
-            # TODO: add "uninstall" here once it is implemented.
+            ("uninstall", "Remove Intermediate CA environment"),
             ("gencsr", "Generate Intermediate CA CSR"),
         )),
         # Endentity commands currently manage the demo TLS server only.
@@ -1341,6 +1350,7 @@ COMMANDS = {
     ("intermediate", "init"): lambda a: init_intermediate(a.force, a.yes),
     ("intermediate", "gencsr"): lambda a: generate_intermediate_csr(a.force,
                                                                     a.yes),
+    ("intermediate", "uninstall"): lambda a: uninstall_intermediate(a.yes),
     ("endentity", "init"): lambda a: init_endentity(a.force, a.yes),
     ("endentity", "gencsr"): lambda a: generate_endentity_csr(a.force, a.yes),
     ("endentity", "uninstall"): lambda a: uninstall_endentity(a.yes),
