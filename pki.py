@@ -2,6 +2,8 @@
 
 import argparse
 import configparser
+import errno
+import ipaddress
 import os
 import shutil
 import socket
@@ -21,9 +23,20 @@ ROOT_CONFIGS = SCRIPT_DIR / "configs" / "root-ca"
 INTERMEDIATE_CONFIG_DIR = Path("/etc/pki-lab/intermediate-ca")
 INTERMEDIATE_CONFIGS = SCRIPT_DIR / "configs" / "intermediate-ca"
 
+# Endentity: has no CA database and no CA signing config.
+# NOTE: The endentity used for the demo is a TLS server. Other end entities
+# (e.g. clients) may be added later with different requirements (subject,
+# SAN type, key usages), so server-specific choices below are marked.
+ENDENTITY_CONFIG_DIR = Path("/etc/pki-lab/endentity")
+ENDENTITY_CONFIGS = SCRIPT_DIR / "configs" / "endentity"
+EXAMPLE_ENDENTITY_IP = ipaddress.ip_address("192.168.1.100")
+# TLS-server specific: other end entities will need their own subject.
+ENDENTITY_SUBJECT = "/CN=PKI Lab Server/O=PKI Lab"
+
 CONFIGS = {
     "root": CONFIG_DIR / "role.conf",
     "intermediate": INTERMEDIATE_CONFIG_DIR / "role.conf",
+    "endentity": ENDENTITY_CONFIG_DIR / "role.conf",
 }
 
 # Directories holding sensitive material; must be mode 0700.
@@ -301,9 +314,11 @@ def root_preflight(require_ca=False):
 # Role / environment detection
 # --------------------------------------------------------------------------
 
-# TODO: Extend role detection when endentity support is introduced.
-# NOTE: End entities do not require CA database files or CA signing
-# configuration, so their validation must not reuse the CA workspace checks.
+# NOTE: The endentity role is detected from its config only (no hostname rule).
+# Each role is validated separately: the endentity must never be required to
+# have CA database files or CA signing configuration.
+# NOTE: The only endentity today is the demo TLS server. Other end entities
+# (e.g. clients) would need their own role name or a type setting here.
 def detect_role():
     detected = {"root-ca": "root",
                 "intermediate-ca": "intermediate"}.get(socket.gethostname())
@@ -327,9 +342,11 @@ def detect_role():
         return config_roles[0], "config", None
 
     if len(config_roles) > 1:
-        return None, None, "Multiple CA configurations found"
+        return None, None, "Multiple role configurations found"
 
-    return None, None, "Unable to determine CA role"
+    # No role configuration at all: "unknown" is a valid result, and no
+    # Root, Intermediate or Endentity requirements apply to it.
+    return "unknown", None, None
 
 
 def check_environment():
@@ -348,11 +365,17 @@ def check_environment():
             elif configured != role:
                 error = f"{config_path} declares {configured!r}, expected {role!r}"
 
+    endentity_ip = None
+    if not error and role == "endentity":
+        endentity_ip, error = read_endentity_ip(CONFIGS["endentity"])
+
     print("PKI Environment")
     print("----------------")
     print(f"Hostname : {hostname}")
-    print(f"Role     : {role or 'Unknown'}")
+    print(f"Role     : {role or 'unknown'}")
     print(f"Source   : {source or 'None'}")
+    if endentity_ip:
+        print(f"IP       : {endentity_ip}")
 
     if error:
         print("Status   : ERROR")
@@ -360,6 +383,13 @@ def check_environment():
         return 1
 
     print("Status   : OK")
+    if role == "unknown":
+        print("Note     : no role configuration found on this host; "
+              "run '<role> init' to set one up")
+    if endentity_ip == EXAMPLE_ENDENTITY_IP:
+        print(f"Warning  : endentity IP is still the example value "
+              f"({EXAMPLE_ENDENTITY_IP}); set the real LAN IP in "
+              f"{CONFIGS['endentity']}")
     return 0
 
 
@@ -367,9 +397,10 @@ def check_environment():
 # Shared init helpers
 # --------------------------------------------------------------------------
 
-def validate_templates(templates_dir, role_name):
+def validate_templates(templates_dir, role_name,
+                       names=("openssl.cnf", "role.conf")):
     """Return the template paths if valid, else print an error -> None."""
-    required = [templates_dir / "openssl.cnf", templates_dir / "role.conf"]
+    required = [templates_dir / name for name in names]
 
     for path in required:
         if not path.is_file():
@@ -892,6 +923,356 @@ def generate_intermediate_csr(force=False, yes=False):
 
 
 # --------------------------------------------------------------------------
+# Endentity
+# --------------------------------------------------------------------------
+# The endentity implemented here is the demo TLS server. Other end entities
+# (e.g. client certificates) have different requirements (subject, SAN type,
+# key usages, extended key usage), so anything TLS-server specific is marked
+# below and should be made configurable before adding another kind.
+
+ENDENTITY_KEY = PKI_DIR / "private" / "endentity.key"
+ENDENTITY_CSR = PKI_DIR / "certs" / "endentity.csr"
+ENDENTITY_CRT = PKI_DIR / "certs" / "endentity.crt"
+
+
+# NOTE: TLS-server specific: the endentity is identified by an IP SAN only.
+# Other end entities may need DNS names, e-mail addresses or no SAN at all.
+def read_endentity_ip(path):
+    """Return (ip_address, error) from the [endentity] section."""
+    config = configparser.ConfigParser()
+
+    try:
+        with path.open() as file:
+            config.read_file(file)
+    except (OSError, configparser.Error) as error:
+        return None, f"{path}: {error}"
+
+    if not config.has_section("endentity"):
+        return None, f"{path}: missing [endentity] section"
+
+    value = config.get("endentity", "ip", fallback="").strip()
+    if not value:
+        return None, f"{path}: missing 'ip' in [endentity]"
+
+    try:
+        return ipaddress.ip_address(value), None
+    except ValueError:
+        return None, f"{path}: invalid IP address {value!r} in [endentity]"
+
+
+def load_endentity_config(path):
+    """Return (ip_address, error) after validating role and [endentity]."""
+    problem = role_problem(path, "endentity")
+    if problem:
+        return None, problem
+    return read_endentity_ip(path)
+
+
+def validate_endentity_workspace():
+    """Return an error string, or None if the endentity workspace is valid.
+
+    Deliberately independent of the CA workspace checks: the endentity has no
+    CA database, serial file or signing configuration.
+    """
+    private_dirs = [PKI_DIR, PKI_DIR / "private"]
+    other_dirs = [PKI_DIR / "certs"]
+    files = [CONFIGS["endentity"]]
+
+    problem = first_symlink([*private_dirs, *other_dirs, *files])
+    if problem:
+        return problem
+
+    for path in [*private_dirs, *other_dirs]:
+        if not path.exists():
+            return f"missing directory: {path}. Run 'endentity init' first."
+        if not path.is_dir():
+            return f"not a directory: {path}"
+
+    for path in files:
+        if not path.exists():
+            return f"missing file: {path}. Run 'endentity init' first."
+        if not path.is_file():
+            return f"not a regular file: {path}"
+
+    for path in private_dirs:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode != 0o700:
+            return f"insecure permissions {oct(mode)} on {path} (want 0o700)"
+
+    return None
+
+
+def csr_san_ips(csr):
+    """Return the set of IP SAN entries found in a CSR."""
+    text = subprocess.run(
+        ["openssl", "req", "-in", str(csr), "-noout", "-text"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+
+    ips = set()
+    for line in text.splitlines():
+        for part in line.split(","):
+            part = part.strip()
+            if part.startswith("IP Address:"):
+                try:
+                    ips.add(ipaddress.ip_address(
+                        part[len("IP Address:"):].strip()))
+                except ValueError:
+                    pass
+    return ips
+
+
+def init_endentity(force=False, yes=False):
+    if not require_root():
+        return 1
+
+    required = validate_templates(ENDENTITY_CONFIGS, "endentity",
+                                  names=("role.conf",))
+    if required is None:
+        return 1
+
+    _, problem = load_endentity_config(ENDENTITY_CONFIGS / "role.conf")
+    if problem:
+        err(problem)
+        return 1
+
+    # Refuse unsafe workspace paths before changing anything.
+    if not workspace_dirs_safe(("private", "certs")):
+        return 1
+
+    try:
+        if not deploy_configs(required, ENDENTITY_CONFIG_DIR, "endentity",
+                              force, yes):
+            return 1
+
+        ip, problem = read_endentity_ip(CONFIGS["endentity"])
+        if problem:
+            err(f"deployed configuration: {problem}")
+            return 1
+
+        # Only what an end entity needs: no CA database, no CA directories.
+        # NOTE: Layout is for the demo TLS server (one key, one certificate).
+        PKI_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (PKI_DIR / "private").mkdir(mode=0o700, exist_ok=True)
+        (PKI_DIR / "certs").mkdir(exist_ok=True)
+
+        # Also fix permissions on directories that already existed.
+        for path in (PKI_DIR, PKI_DIR / "private"):
+            os.chmod(path, 0o700)
+
+        problem = validate_endentity_workspace()
+        if problem:
+            err(f"workspace validation failed: {problem}")
+            return 1
+
+        print("Endentity workspace initialized.")
+        print(f"Endentity IP: {ip}")
+        if ip == EXAMPLE_ENDENTITY_IP:
+            print(f"Warning: the endentity IP is still the example value "
+                  f"({EXAMPLE_ENDENTITY_IP}). Edit {CONFIGS['endentity']} "
+                  "before running 'endentity gencsr'.")
+        print("Note: no key or certificate yet. Run 'endentity gencsr'; "
+              "the Intermediate CA signs the CSR.")
+        return 0
+
+    except OSError as error:
+        err(f"initializing endentity: {error}", sep=" ")
+        return 1
+
+
+def generate_endentity_csr(force=False, yes=False):
+    if not require_root():
+        return 1
+
+    config_path = CONFIGS["endentity"]
+
+    if config_path.is_symlink():
+        err(f"refusing to use symlink: {config_path}")
+        return 1
+    if not config_path.is_file():
+        err(f"missing configuration file: {config_path}")
+        return 1
+
+    ip, problem = load_endentity_config(config_path)
+    if problem:
+        err(problem)
+        return 1
+
+    problem = validate_endentity_workspace()
+    if problem:
+        err(f"workspace is not ready: {problem}. "
+            "Run 'endentity init' first.")
+        return 1
+
+    existing = existing_pair(
+        (ENDENTITY_KEY, ENDENTITY_CSR), force,
+        "only one of key/CSR exists. Resolve the incomplete pair manually.",
+        "refusing to overwrite existing endentity key/CSR. "
+        "Use --force to replace them.",
+    )
+    if existing is None:
+        return 1
+
+    if existing:
+        if not confirm_overwrite(existing, yes):
+            return 1
+        if ENDENTITY_CRT.exists():
+            print(f"Warning: {ENDENTITY_CRT} was issued for the old key and "
+                  "will no longer match the new one.")
+
+    if ip == EXAMPLE_ENDENTITY_IP:
+        print(f"Warning: the endentity IP is still the example value "
+              f"({EXAMPLE_ENDENTITY_IP}).")
+
+    temps = []
+
+    def build():
+        # Temporary files next to their final locations (same filesystem).
+        temp_key = make_temp(".endentity-key-", ENDENTITY_KEY.parent)
+        temps.append(temp_key)
+        temp_csr = make_temp(".endentity-csr-", ENDENTITY_CSR.parent)
+        temps.append(temp_csr)
+
+        # The key is generated here and never leaves this machine.
+        print("Generating encrypted endentity private key...")
+        generate_encrypted_key(temp_key)
+
+        # Prompts for the passphrase. IP SAN only; no DNS SAN.
+        # NOTE: TLS-server specific; other end entities need other SANs and
+        # may also need keyUsage/extendedKeyUsage in the request.
+        print("Generating certificate signing request...")
+        subprocess.run(
+            ["openssl", "req", "-new", "-key", temp_key,
+             "-subj", ENDENTITY_SUBJECT,
+             "-addext", f"subjectAltName=IP:{ip}",
+             "-sha256", "-out", temp_csr],
+            check=True,
+        )
+
+        verify = verify_csr(temp_csr)
+        if verify.returncode != 0:
+            err("generated CSR failed signature verification.")
+            if verify.stderr.strip():
+                print(verify.stderr.strip(), file=sys.stderr)
+            return 1
+
+        subject_line = csr_subject(temp_csr)
+
+        print("CSR signature: OK")
+        print(subject_line)
+
+        if ip not in csr_san_ips(temp_csr):
+            err(f"the CSR does not contain the IP SAN {ip}.")
+            return 1
+
+        print(f"IP SAN       : {ip}")
+
+        os.chmod(temp_csr, 0o644)
+
+        # Install both files only now that everything succeeded.
+        # NOTE: Installing the key and CSR is not transactional. If the
+        # second replacement fails, the workspace may contain an incomplete
+        # pair.
+        os.replace(temp_key, ENDENTITY_KEY)
+        os.replace(temp_csr, ENDENTITY_CSR)
+
+        print("Endentity key and CSR generated successfully.")
+        print(f"Private key : {ENDENTITY_KEY}")
+        print(f"CSR         : {ENDENTITY_CSR}")
+        return 0
+
+    return run_guarded(build, "OpenSSL command failed",
+                       "generating endentity CSR", temps)
+
+
+def uninstall_endentity(yes=False):
+    if not require_root():
+        return 1
+
+    # Only these designated paths are ever touched.
+    # NOTE: These are the demo TLS server's files; another end entity would
+    # have its own key/CSR/certificate names.
+    files = [ENDENTITY_KEY, ENDENTITY_CSR, ENDENTITY_CRT, CONFIGS["endentity"]]
+    dirs = [PKI_DIR / "private", PKI_DIR / "certs", PKI_DIR,
+            ENDENTITY_CONFIG_DIR]
+
+    for path in files + dirs:
+        if path.is_symlink():
+            err(f"refusing to remove symlink: {path}")
+            return 1
+
+    for path in files:
+        if path.exists() and not path.is_file():
+            err(f"not a regular file: {path}")
+            return 1
+
+    for path in dirs:
+        if path.exists() and not path.is_dir():
+            err(f"not a directory: {path}")
+            return 1
+
+    for parent in {PKI_DIR.parent, ENDENTITY_CONFIG_DIR.parent}:
+        if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
+            err(f"invalid parent directory: {parent}")
+            return 1
+
+    print("The following files will be permanently removed:")
+    for path in files:
+        print(f"  {path}")
+
+    print("\nThese directories are removed only if they are empty:")
+    for path in dirs:
+        print(f"  {path}")
+
+    print("\nThis includes the endentity private key.")
+
+    if not yes:
+        try:
+            answer = input("\nType 'yes' to continue: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nUninstall cancelled.")
+            return 1
+
+        if answer != "yes":
+            print("Uninstall cancelled.")
+            return 1
+    else:
+        print("\n--yes supplied: skipping confirmation.")
+
+    try:
+        for path in files:
+            if path.is_symlink():
+                raise OSError(f"Target became a symlink: {path}")
+            if path.exists():
+                path.unlink()
+                print(f"Removed: {path}")
+            else:
+                print(f"Not found: {path}")
+
+        # Children come before parents in dirs, so rmdir order is safe.
+        for path in dirs:
+            if path.is_symlink():
+                raise OSError(f"Target became a symlink: {path}")
+            if not path.exists():
+                print(f"Not found: {path}")
+                continue
+            try:
+                path.rmdir()
+                print(f"Removed: {path}")
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                print(f"Kept (not empty): {path}")
+
+        print("Endentity environment uninstalled.")
+        return 0
+
+    except OSError as error:
+        err(f"during uninstall: {error}", sep=" ")
+        return 1
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -922,6 +1303,12 @@ def build_parser():
             ("init", "Initialize Intermediate CA"),
             # TODO: add "uninstall" here once it is implemented.
             ("gencsr", "Generate Intermediate CA CSR"),
+        )),
+        # Endentity commands currently manage the demo TLS server only.
+        ("endentity", "Endentity operations", (
+            ("init", "Initialize the endentity"),
+            ("gencsr", "Generate the endentity key and CSR"),
+            ("uninstall", "Remove the endentity environment"),
         )),
     )
 
@@ -954,6 +1341,9 @@ COMMANDS = {
     ("intermediate", "init"): lambda a: init_intermediate(a.force, a.yes),
     ("intermediate", "gencsr"): lambda a: generate_intermediate_csr(a.force,
                                                                     a.yes),
+    ("endentity", "init"): lambda a: init_endentity(a.force, a.yes),
+    ("endentity", "gencsr"): lambda a: generate_endentity_csr(a.force, a.yes),
+    ("endentity", "uninstall"): lambda a: uninstall_endentity(a.yes),
 }
 
 
