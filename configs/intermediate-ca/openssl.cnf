@@ -13,6 +13,7 @@ default_md        = sha256
 default_days      = 365
 unique_subject    = no
 policy            = policy_loose
+copy_extensions   = copy
 
 [ policy_loose ]
 countryName            = optional

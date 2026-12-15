@@ -13,7 +13,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 PKI_DIR = Path("/root/pki")
@@ -32,6 +31,9 @@ ENDENTITY_CONFIGS = SCRIPT_DIR / "configs" / "endentity"
 EXAMPLE_ENDENTITY_IP = ipaddress.ip_address("192.168.1.100")
 # TLS-server specific: other end entities will need their own subject.
 ENDENTITY_SUBJECT = "/CN=PKI Lab Server/O=PKI Lab"
+# Extension section in the Intermediate CA's openssl.cnf used for end-entity
+# certificates. TLS-server specific; must exist in that file.
+ENDENTITY_EXTENSIONS = "server_cert"
 
 CONFIGS = {
     "root": CONFIG_DIR / "role.conf",
@@ -931,6 +933,134 @@ def uninstall_intermediate(yes=False):
     return uninstall_ca("Intermediate CA",
                         [INTERMEDIATE_CONFIG_DIR, PKI_DIR], yes)
 
+def sign_endentity_csr(csr, force=False, yes=False):
+    if not require_root() or not require_intermediate_ca():
+        return 1
+
+    csr_path = Path(csr)
+    config_path = INTERMEDIATE_CONFIG_DIR / "openssl.cnf"
+    role_path = INTERMEDIATE_CONFIG_DIR / "role.conf"
+    certs_dir = PKI_DIR / "certs"
+    ca_key = PKI_DIR / "private" / "intermediate-ca.key"
+    ca_cert = certs_dir / "intermediate-ca.crt"
+    output_path = certs_dir / "endentity.crt"
+
+    for path in (config_path, role_path, ca_key, ca_cert):
+        if path.is_symlink():
+            err(f"refusing to use symlink: {path}")
+            return 1
+        if not path.is_file():
+            hint = (" Run 'root sign' and install the certificate first."
+                    if path == ca_cert else "")
+            err(f"missing file: {path}.{hint}")
+            return 1
+
+    problem = (role_problem(role_path, "intermediate")
+               or validate_intermediate_workspace())
+    if problem:
+        err(problem)
+        return 1
+
+    # Validate the CSR.
+    if csr_path.is_symlink():
+        err(f"refusing to use symlink: {csr_path}")
+        return 1
+    if not csr_path.exists():
+        err(f"CSR not found: {csr_path}")
+        return 1
+    if not csr_path.is_file():
+        err(f"CSR is not a regular file: {csr_path}")
+        return 1
+
+    try:
+        verify = verify_csr(csr_path)
+        if verify.returncode != 0:
+            err(f"invalid CSR or signature: {csr_path}")
+            if verify.stderr.strip():
+                print(verify.stderr.strip(), file=sys.stderr)
+            return 1
+
+        subject = csr_subject(csr_path)
+        requested_ips = csr_san_ips(csr_path)
+    except subprocess.CalledProcessError as error:
+        err(f"unable to read CSR: {(error.stderr or '').strip()}")
+        return 1
+    except OSError as error:
+        err(f"unable to run openssl: {error}")
+        return 1
+
+    print("CSR signature: OK")
+    print(subject)
+
+    # TLS-server specific: the certificate is identified by its IP SAN.
+    if not requested_ips:
+        err("the CSR has no IP SAN; refusing to issue a server certificate.")
+        return 1
+    print("IP SAN       : " + ", ".join(sorted(map(str, requested_ips))))
+
+    # Handle the output path.
+    existing = collect_existing((output_path,))
+    if existing is None:
+        return 1
+
+    if existing:
+        if not force:
+            err(f"refusing to overwrite existing certificate: "
+                f"{output_path}. Use --force to replace it.")
+            return 1
+        if not confirm_overwrite(existing, yes):
+            return 1
+        print("Note: --force replaces the file only; existing CA database "
+              "entries are kept and nothing is revoked.")
+
+    temps = []
+
+    def sign():
+        temp_cert = make_temp(".endentity-", certs_dir)
+        temps.append(temp_cert)
+
+        command = [
+            "openssl", "ca", "-config", str(config_path),
+            "-name", "CA_default", "-extensions", ENDENTITY_EXTENSIONS,
+            "-in", str(csr_path), "-out", temp_cert,
+            "-notext", "-md", "sha256",
+        ]
+        if yes:
+            command.append("-batch")
+
+        print("Signing CSR with the Intermediate CA (passphrase required)...")
+        subprocess.run(command, check=True)
+
+        # If signing was declined at the prompt, OpenSSL may still exit 0
+        # without writing a certificate.
+        check = subprocess.run(
+            ["openssl", "x509", "-in", temp_cert, "-noout"],
+            capture_output=True,
+        )
+        if check.returncode != 0:
+            err("no certificate was issued (signing declined?).")
+            return 1
+
+        # 'openssl ca' drops CSR extensions unless copy_extensions is set,
+        # so confirm the SAN really made it into the certificate.
+        missing = requested_ips - cert_san_ips(temp_cert)
+        if missing:
+            err("the issued certificate lacks the requested IP SAN "
+                f"({', '.join(sorted(map(str, missing)))}). Check "
+                f"'copy_extensions' or the [{ENDENTITY_EXTENSIONS}] "
+                "section in the Intermediate CA openssl.cnf. The CA "
+                "database already recorded this issuance.")
+            return 1
+
+        os.chmod(temp_cert, 0o644)
+        os.replace(temp_cert, output_path)
+
+        print("Endentity certificate issued.")
+        print(f"Certificate : {output_path}")
+        return 0
+
+    return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
+
 # --------------------------------------------------------------------------
 # Endentity
 # --------------------------------------------------------------------------
@@ -1010,14 +1140,8 @@ def validate_endentity_workspace():
 
     return None
 
-
-def csr_san_ips(csr):
-    """Return the set of IP SAN entries found in a CSR."""
-    text = subprocess.run(
-        ["openssl", "req", "-in", str(csr), "-noout", "-text"],
-        capture_output=True, text=True, check=True,
-    ).stdout
-
+def parse_san_ips(text):
+    """Return the set of IP SAN entries found in 'openssl ... -text' output."""
     ips = set()
     for line in text.splitlines():
         for part in line.split(","):
@@ -1029,6 +1153,22 @@ def csr_san_ips(csr):
                 except ValueError:
                     pass
     return ips
+
+
+def csr_san_ips(csr):
+    """Return the set of IP SAN entries found in a CSR."""
+    return parse_san_ips(subprocess.run(
+        ["openssl", "req", "-in", str(csr), "-noout", "-text"],
+        capture_output=True, text=True, check=True,
+    ).stdout)
+
+
+def cert_san_ips(cert):
+    """Return the set of IP SAN entries found in a certificate."""
+    return parse_san_ips(subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-text"],
+        capture_output=True, text=True, check=True,
+    ).stdout)
 
 
 def init_endentity(force=False, yes=False):
@@ -1312,6 +1452,7 @@ def build_parser():
             ("init", "Initialize Intermediate CA"),
             ("uninstall", "Remove Intermediate CA environment"),
             ("gencsr", "Generate Intermediate CA CSR"),
+            ("sign", "Sign an endentity CSR"),
         )),
         # Endentity commands currently manage the demo TLS server only.
         ("endentity", "Endentity operations", (
@@ -1320,6 +1461,7 @@ def build_parser():
             ("uninstall", "Remove the endentity environment"),
         )),
     )
+
 
     for role, role_help, actions in groups:
         role_parser = roles.add_parser(role, help=role_help)
@@ -1332,6 +1474,11 @@ def build_parser():
                 command.add_argument(
                     "csr", metavar="CSR",
                     help="path to the Intermediate CA certificate request",
+                )
+            if (role, name) in (("root", "sign"), ("intermediate", "sign")):
+                command.add_argument(
+                    "csr", metavar="CSR",
+                    help="path to the certificate request to sign",
                 )
             add_common_options(command)
 
@@ -1350,6 +1497,8 @@ COMMANDS = {
     ("intermediate", "init"): lambda a: init_intermediate(a.force, a.yes),
     ("intermediate", "gencsr"): lambda a: generate_intermediate_csr(a.force,
                                                                     a.yes),
+    ("intermediate", "sign"): lambda a: sign_endentity_csr(a.csr, a.force,
+                                                                   a.yes),
     ("intermediate", "uninstall"): lambda a: uninstall_intermediate(a.yes),
     ("endentity", "init"): lambda a: init_endentity(a.force, a.yes),
     ("endentity", "gencsr"): lambda a: generate_endentity_csr(a.force, a.yes),
