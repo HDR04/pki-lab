@@ -75,7 +75,7 @@ case "${1:-}:$ROLE" in
     openssl verify -CAfile "$PKI/certs/ca.crt" "$PKI/certs/intermediate-ca.crt" ;;
 
   get-certs:www-server)
-    need /exchange/certs/ca.crt
+    copy /exchange/certs/ca.crt "$PKI/certs"
     copy /exchange/server-certs/endentity.crt "$PKI/certs"
     copy /exchange/server-certs/intermediate-ca.crt "$PKI/certs"
     cat "$PKI/certs/endentity.crt" "$PKI/certs/intermediate-ca.crt" > "$PKI/certs/fullchain.crt"
