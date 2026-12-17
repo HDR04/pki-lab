@@ -1,0 +1,138 @@
+name: pki-lab
+
+services:
+  root-ca:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: pki-lab:dev
+    container_name: pki-root-ca
+    hostname: root-ca
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    stdin_open: true
+    tty: true
+    volumes:
+      - root-pki:/root/pki
+      - root-config:/etc/pki-lab/root-ca
+      - exchange-csr:/exchange/csr:ro
+      - exchange-certs:/exchange/certs
+    networks:
+      pki-network:
+        ipv4_address: 192.168.57.10
+
+
+  intermediate-ca:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: pki-lab:dev
+    container_name: pki-intermediate-ca
+    hostname: intermediate-ca
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    stdin_open: true
+    tty: true
+    volumes:
+      - intermediate-pki:/root/pki
+      - intermediate-config:/etc/pki-lab/intermediate-ca
+      - exchange-csr:/exchange/csr
+      - exchange-certs:/exchange/certs:ro
+      - exchange-server-csr:/exchange/server-csr:ro
+      - exchange-server-certs:/exchange/server-certs
+    networks:
+      pki-network:
+        ipv4_address: 192.168.57.20
+
+
+
+  www-server:
+    image: pki-lab:dev
+    container_name: pki-www-server
+    hostname: www-server
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    stdin_open: true
+    tty: true
+    volumes:
+      - exchange-certs:/exchange/certs:ro
+      - exchange-server-csr:/exchange/server-csr
+      - exchange-server-certs:/exchange/server-certs:ro
+      - endentity-pki:/root/pki
+      - endentity-config:/etc/pki-lab/endentity
+    networks:
+      pki-network:
+        ipv4_address: 192.168.57.30
+
+  client:
+    image: pki-lab:dev
+    container_name: pki-client
+    hostname: client
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    stdin_open: true
+    tty: true
+    volumes:
+      - exchange-certs:/exchange/certs:ro
+    networks:
+      pki-network:
+        ipv4_address: 192.168.57.40
+
+volumes:
+  root-pki:
+  intermediate-pki:
+  root-config:
+  intermediate-config:
+  exchange-csr:
+  exchange-certs:
+  exchange-server-csr:
+  exchange-server-certs:
+  endentity-pki:
+  endentity-config:
+
+networks:
+  pki-network:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.57.0/24
