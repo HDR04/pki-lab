@@ -6,6 +6,7 @@ import errno
 import inspect
 import ipaddress
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -643,7 +644,96 @@ def generate_root_cert(force=False, yes=False):
                        "generating Root CA certificate", temps)
 
 
-def sign_intermediate_csr(csr, force=False, yes=False):
+FALLBACK_DIR = "/tmp"
+HOST_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def ssh(host, command):
+    return subprocess.run(["ssh", host, command],
+                          capture_output=True, text=True)
+
+
+def remote_dir(host, config, subdir, default_base=None):
+    """Return (directory, error): <dir>/<subdir> on the recipient, or /tmp.
+
+    'dir' is read from the recipient's configuration file over SSH.
+    """
+    result = ssh(
+        host,
+        "sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
+        f"{shlex.quote(str(config))} | head -n 1",
+    )
+    if result.returncode == 255:
+        return None, (f"cannot connect to {host} over SSH: "
+                      f"{result.stderr.strip()}")
+
+    base = result.stdout.strip().split("#")[0].strip()
+    if not re.fullmatch(r"/[\w./-]+", base):
+        base = default_base
+
+    if base:
+        directory = f"{base.rstrip('/')}/{subdir}"
+        if ssh(host, f"test -d {shlex.quote(directory)}").returncode == 0:
+            return directory, None
+
+    print(f"Recipient directory unavailable; using {FALLBACK_DIR}. "
+          "Move the file into place on the recipient.")
+    return FALLBACK_DIR, None
+
+
+def prepare_transfer(host, filename, config, subdir, force, yes,
+                     default_base=None):
+    """Check the recipient before any work. Return the remote path or None."""
+    if not HOST_PATTERN.fullmatch(host):
+        err(f"invalid host name: {host!r}")
+        return None
+
+    try:
+        socket.gethostbyname(host)
+    except OSError:
+        err(f"cannot resolve {host} (add it to /etc/hosts).")
+        return None
+
+    for tool in ("ssh", "scp"):
+        if not shutil.which(tool):
+            err(f"{tool} is not installed.")
+            return None
+
+    directory, error = remote_dir(host, config, subdir, default_base)
+    if error:
+        err(error)
+        return None
+
+    remote_path = f"{directory}/{filename}"
+    exists = ssh(host, f"test -e {shlex.quote(remote_path)}")
+    if exists.returncode == 255:
+        err(f"cannot connect to {host} over SSH: {exists.stderr.strip()}")
+        return None
+
+    if exists.returncode == 0:
+        if not force:
+            err(f"refusing to overwrite {host}:{remote_path}. "
+                "Use --force to replace it.")
+            return None
+        if not confirm_overwrite([f"{host}:{remote_path}"], yes):
+            return None
+
+    return remote_path
+
+
+def send_file(path, host, remote_path, verb):
+    """Send one CSR or certificate (never a private key)."""
+    result = subprocess.run(["scp", str(path), f"{host}:{remote_path}"])
+    if result.returncode != 0:
+        err(f"transfer to {host} failed (exit code {result.returncode}). "
+            f"The file was {verb} and is available locally: {path}")
+        return 1
+
+    print(f"Sent: {host}:{remote_path}")
+    return 0
+
+
+def sign_intermediate_csr(csr, force=False, yes=False, send_to=None):
     if not root_preflight(require_ca=True):
         return 1
 
@@ -697,6 +787,14 @@ def sign_intermediate_csr(csr, force=False, yes=False):
         print("Note: --force replaces the file only; existing CA database "
               "entries are kept and nothing is revoked.")
 
+    remote_path = None
+    if send_to:
+        remote_path = prepare_transfer(
+            send_to, output_path.name,
+            INTERMEDIATE_CONFIG_DIR / "openssl.cnf", "certs", force, yes)
+        if remote_path is None:
+            return 1
+
     temps = []
 
     def sign():
@@ -730,6 +828,8 @@ def sign_intermediate_csr(csr, force=False, yes=False):
 
         print("Intermediate CA certificate issued.")
         print(f"Certificate : {output_path}")
+        if remote_path:
+            return send_file(output_path, send_to, remote_path, "issued")
         return 0
 
     return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
@@ -851,7 +951,7 @@ def init_intermediate(force=False, yes=False):
         return 1
 
 
-def generate_intermediate_csr(force=False, yes=False):
+def generate_intermediate_csr(force=False, yes=False, send_to=None):
     if not require_root() or not require_intermediate_ca():
         return 1
 
@@ -895,6 +995,14 @@ def generate_intermediate_csr(force=False, yes=False):
         if cert_path.exists():
             print(f"Warning: {cert_path} was issued for the old key and "
                   "will no longer match the new one.")
+
+    remote_path = None
+    if send_to:
+        remote_path = prepare_transfer(
+            send_to, csr_path.name, CONFIG_DIR / "openssl.cnf", "csr",
+            force, yes)
+        if remote_path is None:
+            return 1
 
     temps = []
 
@@ -948,6 +1056,8 @@ def generate_intermediate_csr(force=False, yes=False):
         print("Intermediate CA key and CSR generated successfully.")
         print(f"Private key : {key_path}")
         print(f"CSR         : {csr_path}")
+        if remote_path:
+            return send_file(csr_path, send_to, remote_path, "generated")
         return 0
 
     return run_guarded(build, "OpenSSL command failed",
@@ -961,7 +1071,7 @@ def uninstall_intermediate(yes=False):
     return uninstall_ca("Intermediate CA",
                         [INTERMEDIATE_CONFIG_DIR, PKI_DIR], yes)
 
-def sign_endentity_csr(csr, force=False, yes=False):
+def sign_endentity_csr(csr, force=False, yes=False, send_to=None):
     if not require_root() or not require_intermediate_ca():
         return 1
 
@@ -1041,6 +1151,14 @@ def sign_endentity_csr(csr, force=False, yes=False):
         print("Note: --force replaces the file only; existing CA database "
               "entries are kept and nothing is revoked.")
 
+    remote_path = None
+    if send_to:
+        remote_path = prepare_transfer(
+            send_to, output_path.name, ENDENTITY_CONFIG_DIR / "role.conf",
+            "certs", force, yes, default_base=str(PKI_DIR))
+        if remote_path is None:
+            return 1
+
     temps = []
 
     def sign():
@@ -1085,6 +1203,8 @@ def sign_endentity_csr(csr, force=False, yes=False):
 
         print("Endentity certificate issued.")
         print(f"Certificate : {output_path}")
+        if remote_path:
+            return send_file(output_path, send_to, remote_path, "issued")
         return 0
 
     return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
@@ -1257,7 +1377,7 @@ def init_endentity(force=False, yes=False):
         return 1
 
 
-def generate_endentity_csr(force=False, yes=False):
+def generate_endentity_csr(force=False, yes=False, send_to=None):
     if not require_root():
         return 1
 
@@ -1300,6 +1420,14 @@ def generate_endentity_csr(force=False, yes=False):
     if ip == EXAMPLE_ENDENTITY_IP:
         print(f"Warning: the endentity IP is still the example value "
               f"({EXAMPLE_ENDENTITY_IP}).")
+
+    remote_path = None
+    if send_to:
+        remote_path = prepare_transfer(
+            send_to, ENDENTITY_CSR.name,
+            INTERMEDIATE_CONFIG_DIR / "openssl.cnf", "csr", force, yes)
+        if remote_path is None:
+            return 1
 
     temps = []
 
@@ -1356,6 +1484,9 @@ def generate_endentity_csr(force=False, yes=False):
         print("Endentity key and CSR generated successfully.")
         print(f"Private key : {ENDENTITY_KEY}")
         print(f"CSR         : {ENDENTITY_CSR}")
+        if remote_path:
+            return send_file(ENDENTITY_CSR, send_to, remote_path,
+                             "generated")
         return 0
 
     return run_guarded(build, "OpenSSL command failed",
@@ -2236,6 +2367,11 @@ def build_parser():
                     "csr", metavar="CSR",
                     help="path to the certificate request to sign",
                 )
+            if name in ("gencsr", "sign"):
+                command.add_argument(
+                    "-s", "--send-to", metavar="HOST",
+                    help="send the result to HOST over SSH/SCP",
+                )
             add_common_options(command)
 
     show = roles.add_parser(
@@ -2294,6 +2430,28 @@ NEXT_STEPS = {
         "nothing is transferred automatically.\n"
         "Then, on the Intermediate CA host:\n"
         "  sudo ./pki.py intermediate sign <CSR>",
+    "intermediate gencsr sent":
+        "The CSR was sent over SSH to the Root CA host (path shown above); "
+        "nothing is signed yet.\n"
+        "Then, on the Root CA host:\n"
+        "  sudo ./pki.py root sign <CSR>",
+    "root sign sent":
+        f"The certificate was sent over SSH; the Root CA certificate "
+        f"({PKI_DIR / 'certs' / 'ca.crt'}) was not. Copy it to the "
+        f"Intermediate CA host yourself, into {PKI_DIR / 'certs'}/.\n"
+        "Then, on the Intermediate CA host, check the chain:\n"
+        "  sudo ./pki.py verify",
+    "endentity gencsr sent":
+        "The CSR was sent over SSH to the Intermediate CA host (path shown "
+        "above); nothing is signed yet.\n"
+        "Then, on the Intermediate CA host:\n"
+        "  sudo ./pki.py intermediate sign <CSR>",
+    "intermediate sign sent":
+        f"The certificate was sent over SSH; the Root CA certificate and "
+        f"{PKI_DIR / 'certs' / 'intermediate-ca.crt'} were not. Copy "
+        f"them to the Endentity host yourself, into {PKI_DIR / 'certs'}/.\n"
+        "Then, on the Endentity host:\n"
+        "  sudo ./pki.py verify",
 }
 
 # operation -> (title, functions, ((openssl subcommand and flags, purpose)...))
@@ -2362,6 +2520,10 @@ TRACES = {
           "reads certificate fields without modifying anything.")),
     ),
 }
+
+for _operation in ("intermediate gencsr", "root sign", "endentity gencsr",
+                   "intermediate sign"):
+    TRACES[_operation + " sent"] = TRACES[_operation]
 
 
 def source_range(function):
@@ -2464,15 +2626,17 @@ COMMANDS = {
     ("root", "init"): lambda a: init_root(a.force, a.yes),
     ("root", "uninstall"): lambda a: uninstall_root(a.yes),
     ("root", "gencert"): lambda a: generate_root_cert(a.force, a.yes),
-    ("root", "sign"): lambda a: sign_intermediate_csr(a.csr, a.force, a.yes),
+    ("root", "sign"): lambda a: sign_intermediate_csr(
+        a.csr, a.force, a.yes, a.send_to),
     ("intermediate", "init"): lambda a: init_intermediate(a.force, a.yes),
-    ("intermediate", "gencsr"): lambda a: generate_intermediate_csr(a.force,
-                                                                    a.yes),
-    ("intermediate", "sign"): lambda a: sign_endentity_csr(a.csr, a.force,
-                                                                   a.yes),
+    ("intermediate", "gencsr"): lambda a: generate_intermediate_csr(
+        a.force, a.yes, a.send_to),
+    ("intermediate", "sign"): lambda a: sign_endentity_csr(
+        a.csr, a.force, a.yes, a.send_to),
     ("intermediate", "uninstall"): lambda a: uninstall_intermediate(a.yes),
     ("endentity", "init"): lambda a: init_endentity(a.force, a.yes),
-    ("endentity", "gencsr"): lambda a: generate_endentity_csr(a.force, a.yes),
+    ("endentity", "gencsr"): lambda a: generate_endentity_csr(
+        a.force, a.yes, a.send_to),
     ("endentity", "uninstall"): lambda a: uninstall_endentity(a.yes),
 }
 
@@ -2493,8 +2657,10 @@ def main():
     if handler:
         code = handler(args)
         details = {"CSR": args.csr} if hasattr(args, "csr") else None
-        show_operation_result(f"{args.role} {args.action}", code == 0,
-                              details)
+        operation = f"{args.role} {args.action}"
+        if getattr(args, "send_to", None):
+            operation += " sent"
+        show_operation_result(operation, code == 0, details)
         return code
 
     err(f"{args.role} {args.action} is not implemented yet.")
