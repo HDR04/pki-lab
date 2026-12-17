@@ -3,14 +3,17 @@
 import argparse
 import configparser
 import errno
+import inspect
 import ipaddress
 import os
+import shlex
 import shutil
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -43,6 +46,41 @@ CONFIGS = {
 
 # Directories holding sensitive material; must be mode 0700.
 PRIVATE_DIRS = (PKI_DIR, PKI_DIR / "private", PKI_DIR / "database")
+
+
+# --------------------------------------------------------------------------
+# OpenSSL command recording
+# --------------------------------------------------------------------------
+# Every openssl call goes through run_openssl(), so the operation traces show
+# the commands that were really executed, not a separate description.
+
+EXECUTED_OPENSSL = []
+REDACTED = "<redacted>"
+SECRET_FLAGS = {"-pass", "-passin", "-passout", "-passwd", "-password",
+                "-srvpass", "-keypass", "-certpass"}
+
+
+def run_openssl(command, check=False, **kwargs):
+    """subprocess.run() that records the command and its exit code."""
+    result = subprocess.run(command, **kwargs)
+    EXECUTED_OPENSSL.append(([str(part) for part in command],
+                             result.returncode))
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            result.returncode, command, result.stdout, result.stderr)
+    return result
+
+
+def redact_command(command):
+    redacted, hide = [], False
+    for part in command:
+        if hide or part.startswith(("pass:", "env:", "fd:")):
+            redacted.append(REDACTED)
+            hide = False
+        else:
+            redacted.append(part)
+            hide = part in SECRET_FLAGS
+    return redacted
 
 
 # --------------------------------------------------------------------------
@@ -196,14 +234,14 @@ def existing_pair(paths, force, partial_msg, refuse_msg):
 
 
 def verify_csr(csr):
-    return subprocess.run(
+    return run_openssl(
         ["openssl", "req", "-verify", "-noout", "-in", str(csr)],
         capture_output=True, text=True,
     )
 
 
 def csr_subject(csr):
-    return subprocess.run(
+    return run_openssl(
         ["openssl", "req", "-in", str(csr), "-noout",
          "-subject", "-nameopt", "RFC2253"],
         capture_output=True, text=True, check=True,
@@ -212,7 +250,7 @@ def csr_subject(csr):
 
 def generate_encrypted_key(out_path):
     """Generate an encrypted RSA-4096 key (prompts for a passphrase)."""
-    subprocess.run(
+    run_openssl(
         ["openssl", "genpkey", "-algorithm", "RSA", "-aes-256-cbc",
          "-pkeyopt", "rsa_keygen_bits:4096", "-out", out_path],
         check=True,
@@ -351,7 +389,11 @@ def detect_role():
     return "unknown", None, None
 
 
-def check_environment():
+def environment_state():
+    """Detect the role and sanity-check it (no printing).
+
+    Returns a dict: hostname, role, source, error, ip (endentity only).
+    """
     hostname = socket.gethostname()
     role, source, error = detect_role()
 
@@ -371,28 +413,8 @@ def check_environment():
     if not error and role == "endentity":
         endentity_ip, error = read_endentity_ip(CONFIGS["endentity"])
 
-    print("PKI Environment")
-    print("----------------")
-    print(f"Hostname : {hostname}")
-    print(f"Role     : {role or 'unknown'}")
-    print(f"Source   : {source or 'None'}")
-    if endentity_ip:
-        print(f"IP       : {endentity_ip}")
-
-    if error:
-        print("Status   : ERROR")
-        print(f"Reason   : {error}")
-        return 1
-
-    print("Status   : OK")
-    if role == "unknown":
-        print("Note     : no role configuration found on this host; "
-              "run '<role> init' to set one up")
-    if endentity_ip == EXAMPLE_ENDENTITY_IP:
-        print(f"Warning  : endentity IP is still the example value "
-              f"({EXAMPLE_ENDENTITY_IP}); set the real LAN IP in "
-              f"{CONFIGS['endentity']}")
-    return 0
+    return {"hostname": hostname, "role": role, "source": source,
+            "error": error, "ip": endentity_ip}
 
 
 # --------------------------------------------------------------------------
@@ -592,7 +614,7 @@ def generate_root_cert(force=False, yes=False):
         generate_encrypted_key(temp_key)
 
         print("Generating self-signed Root CA certificate...")
-        subprocess.run(
+        run_openssl(
             ["openssl", "req", "-config", str(config_path),
              "-key", temp_key, "-new", "-x509", "-days", "3650",
              "-sha256", "-extensions", "v3_ca", "-out", temp_cert],
@@ -685,11 +707,11 @@ def sign_intermediate_csr(csr, force=False, yes=False):
             command.append("-batch")
 
         print("Signing CSR with the Root CA (passphrase required)...")
-        subprocess.run(command, check=True)
+        run_openssl(command, check=True)
 
         # If signing was declined at the prompt, OpenSSL may still exit 0
         # without writing a certificate.
-        check = subprocess.run(
+        check = run_openssl(
             ["openssl", "x509", "-in", temp_cert, "-noout"],
             capture_output=True,
         )
@@ -882,7 +904,7 @@ def generate_intermediate_csr(force=False, yes=False):
 
         # Prompts for the passphrase, then for the subject.
         print("Generating certificate signing request...")
-        subprocess.run(
+        run_openssl(
             ["openssl", "req", "-new", "-key", temp_key,
              "-config", str(config_path), "-sha256", "-out", temp_csr],
             check=True,
@@ -1029,11 +1051,11 @@ def sign_endentity_csr(csr, force=False, yes=False):
             command.append("-batch")
 
         print("Signing CSR with the Intermediate CA (passphrase required)...")
-        subprocess.run(command, check=True)
+        run_openssl(command, check=True)
 
         # If signing was declined at the prompt, OpenSSL may still exit 0
         # without writing a certificate.
-        check = subprocess.run(
+        check = run_openssl(
             ["openssl", "x509", "-in", temp_cert, "-noout"],
             capture_output=True,
         )
@@ -1157,7 +1179,7 @@ def parse_san_ips(text):
 
 def csr_san_ips(csr):
     """Return the set of IP SAN entries found in a CSR."""
-    return parse_san_ips(subprocess.run(
+    return parse_san_ips(run_openssl(
         ["openssl", "req", "-in", str(csr), "-noout", "-text"],
         capture_output=True, text=True, check=True,
     ).stdout)
@@ -1165,7 +1187,7 @@ def csr_san_ips(csr):
 
 def cert_san_ips(cert):
     """Return the set of IP SAN entries found in a certificate."""
-    return parse_san_ips(subprocess.run(
+    return parse_san_ips(run_openssl(
         ["openssl", "x509", "-in", str(cert), "-noout", "-text"],
         capture_output=True, text=True, check=True,
     ).stdout)
@@ -1290,7 +1312,7 @@ def generate_endentity_csr(force=False, yes=False):
         # NOTE: TLS-server specific; other end entities need other SANs and
         # may also need keyUsage/extendedKeyUsage in the request.
         print("Generating certificate signing request...")
-        subprocess.run(
+        run_openssl(
             ["openssl", "req", "-new", "-key", temp_key,
              "-subj", ENDENTITY_SUBJECT,
              "-addext", f"subjectAltName=IP:{ip}",
@@ -1485,7 +1507,7 @@ class VerifyReport:
 def openssl_output(command):
     """Run a read-only openssl command. Return (stdout, error)."""
     try:
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = run_openssl(command, capture_output=True, text=True)
     except OSError as error:
         return None, str(error)
 
@@ -1901,6 +1923,260 @@ def verify_environment():
 
 
 # --------------------------------------------------------------------------
+# Show
+# --------------------------------------------------------------------------
+# Read-only summary of the environment, configuration, files and certificate
+# metadata. Private-key files are only stat()ed: their contents are never read.
+# Integrity, profile, chain and database validation belong to 'verify'.
+
+CERT_DETAIL_WIDTH = len("Extended Key Usage")
+
+
+def show_openssl(command):
+    """Run a read-only openssl command. Return (stdout, error)."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except OSError as error:
+        return None, str(error)
+
+    if result.returncode != 0:
+        lines = [line.strip() for line in result.stderr.splitlines()
+                 if line.strip()]
+        return None, lines[0] if lines else f"exit code {result.returncode}"
+
+    return result.stdout, None
+
+
+def show_layout(role):
+    """Return (sections, certificates) for a role.
+
+    sections: ordered [(title, missing_label, [paths])]
+    certificates: ordered [(label, path)] shown under 'Certificate details'
+    """
+    if role == "root":
+        certs = PKI_DIR / "certs"
+        return (
+            [("Configuration", "Not found",
+              [CONFIG_DIR / "role.conf", CONFIG_DIR / "openssl.cnf"]),
+             ("Private keys", "Not generated",
+              [PKI_DIR / "private" / "ca.key"]),
+             ("Certificates", "Not generated",
+              [certs / "ca.crt", certs / "intermediate-ca.crt"]),
+             ("CA database", "Not found",
+              [PKI_DIR / "database" / "index.txt",
+               PKI_DIR / "database" / "serial"])],
+            [("Root CA certificate", certs / "ca.crt"),
+             ("Intermediate CA certificate", certs / "intermediate-ca.crt")],
+        )
+
+    if role == "intermediate":
+        certs = PKI_DIR / "certs"
+        return (
+            [("Configuration", "Not found",
+              [INTERMEDIATE_CONFIG_DIR / "role.conf",
+               INTERMEDIATE_CONFIG_DIR / "openssl.cnf"]),
+             ("Private keys", "Not generated",
+              [PKI_DIR / "private" / "intermediate-ca.key"]),
+             ("CSRs", "Not generated",
+              [PKI_DIR / "csr" / "intermediate-ca.csr"]),
+             ("Certificates", "Not generated",
+              [certs / "intermediate-ca.crt", certs / "endentity.crt"]),
+             ("CA database", "Not found",
+              [PKI_DIR / "database" / "index.txt",
+               PKI_DIR / "database" / "serial"])],
+            [("Intermediate CA certificate", certs / "intermediate-ca.crt"),
+             ("Endentity certificate (issued)", certs / "endentity.crt")],
+        )
+
+    # endentity (the demo TLS server)
+    return (
+        [("Configuration", "Not found", [CONFIGS["endentity"]]),
+         ("Private keys", "Not generated", [ENDENTITY_KEY]),
+         ("CSRs", "Not generated", [ENDENTITY_CSR]),
+         ("Certificates", "Not generated", [ENDENTITY_CRT])],
+        [("Endentity certificate", ENDENTITY_CRT)],
+    )
+
+
+def describe_file(path, missing):
+    """Print a path with its permissions and size (never its contents)."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        print(f"  {path}  [{missing}]")
+        return
+    except OSError as error:
+        print(f"  {path}  [Unreadable: {error}]")
+        return
+
+    if stat.S_ISLNK(info.st_mode):
+        print(f"  {path}  [Symlink, not followed]")
+    elif not stat.S_ISREG(info.st_mode):
+        print(f"  {path}  [Not a regular file]")
+    else:
+        print(f"  {path}")
+        print(f"  Permissions: {stat.S_IMODE(info.st_mode):04o}  "
+              f"Size: {info.st_size} bytes")
+
+
+def describe_database_extra(path):
+    """Extra metadata for CA database files (no secrets involved)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        if path.name == "index.txt":
+            records = sum(1 for line in path.read_text().splitlines()
+                          if line.strip())
+            print(f"  Records: {records}")
+        elif path.name == "serial":
+            print(f"  Next serial: {path.read_text().strip() or '(empty)'}")
+    except OSError as error:
+        print(f"  Unreadable: {error}")
+
+
+def certificate_extension(text, name):
+    """Return the value of an X509v3 extension from 'x509 -text' output."""
+    lines = text.splitlines()
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith(f"X509v3 {name}:"):
+            continue
+
+        indent = len(line) - len(line.lstrip())
+        values = []
+        for follow in lines[number + 1:]:
+            if not follow.strip() or \
+                    len(follow) - len(follow.lstrip()) <= indent:
+                break
+            values.append(follow.strip())
+
+        value = ", ".join(values) if values else "(empty)"
+        return value + (" (critical)" if "critical" in stripped else "")
+    return "None"
+
+
+def show_certificate(label, path):
+    print(f"{label} ({path})")
+
+    try:
+        if path.is_symlink():
+            print("  Symlink, not followed\n")
+            return
+        if not path.exists():
+            print("  Not generated\n")
+            return
+        if not path.is_file():
+            print("  Not a regular file\n")
+            return
+    except OSError as error:
+        print(f"  Cannot inspect: {error}\n")
+        return
+
+    meta, error = show_openssl([
+        "openssl", "x509", "-in", str(path), "-noout", "-subject", "-issuer",
+        "-serial", "-startdate", "-enddate", "-nameopt", "RFC2253",
+    ])
+    text = None
+    if not error:
+        text, error = show_openssl(
+            ["openssl", "x509", "-in", str(path), "-noout", "-text"])
+    if error:
+        print(f"  Unreadable certificate: {error}\n")
+        return
+
+    fields = {}
+    for line in meta.splitlines():
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+
+    rows = [
+        ("Subject", fields.get("subject", "?")),
+        ("Issuer", fields.get("issuer", "?")),
+        ("Serial", fields.get("serial", "?")),
+        ("Valid from", fields.get("notBefore", "?")),
+        ("Valid until", fields.get("notAfter", "?")),
+        ("Basic Constraints", certificate_extension(text, "Basic Constraints")),
+        ("Key Usage", certificate_extension(text, "Key Usage")),
+        ("Extended Key Usage",
+         certificate_extension(text, "Extended Key Usage")),
+        ("Subject Alt Names",
+         certificate_extension(text, "Subject Alternative Name")),
+    ]
+    for name, value in rows:
+        print(f"  {name:<{CERT_DETAIL_WIDTH}} : {value}")
+    print()
+
+
+def print_workspace(state):
+    print("Workspace")
+    print("---------")
+    print(f"Source   : {state['source'] or 'None'}")
+    if state["ip"]:
+        print(f"IP       : {state['ip']}")
+
+    if state["error"]:
+        print("Status   : ERROR")
+        print(f"Reason   : {state['error']}")
+        print()
+        return
+
+    print("Status   : OK")
+    if state["role"] == "unknown":
+        print("Note     : no role configuration found on this host; "
+              "run '<role> init' to set one up")
+    if state["ip"] == EXAMPLE_ENDENTITY_IP:
+        print(f"Warning  : endentity IP is still the example value "
+              f"({EXAMPLE_ENDENTITY_IP}); set the real LAN IP in "
+              f"{CONFIGS['endentity']}")
+    print()
+
+
+def show_environment():
+    if not require_root():
+        return 1
+
+    state = environment_state()
+    role = state["role"]
+
+    config = CONFIGS.get(role)
+    config_text = str(config) if config and config.is_file() else "None"
+
+    print("PKI Environment")
+    print("===============")
+    print()
+    print(f"Hostname : {state['hostname']}")
+    print(f"Role     : {role or 'unknown'}")
+    print(f"Config   : {config_text}")
+    print()
+
+    print_workspace(state)
+
+    if state["error"]:
+        return 1
+    if role not in ("root", "intermediate", "endentity"):
+        return 0
+
+    sections, certificates = show_layout(role)
+
+    print("Files")
+    print("-----")
+    for title, missing, paths in sections:
+        print(f"{title}:")
+        for path in paths:
+            describe_file(path, missing)
+            if title == "CA database":
+                describe_database_extra(path)
+        print()
+
+    print("Certificate details")
+    print("-------------------")
+    for label, path in certificates:
+        show_certificate(label, path)
+
+    return 0
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1956,8 +2232,11 @@ def build_parser():
                 )
             add_common_options(command)
 
-    check = roles.add_parser("check", help="Check current CA environment")
-    add_common_options(check)
+    show = roles.add_parser(
+        "show",
+        help="Show environment, configuration, files and certificate details",
+    )
+    add_common_options(show)
 
     verify = roles.add_parser(
         "verify",
@@ -1966,6 +2245,212 @@ def build_parser():
     add_common_options(verify)
 
     return parser
+
+
+# --------------------------------------------------------------------------
+# Operation output (traces and next-step hints)
+# --------------------------------------------------------------------------
+# Printed by main() after a command succeeds. Handlers stay unaware of it.
+
+NEXT_STEPS = {
+    "root init":
+        "Generate the Root CA key and certificate:\n"
+        "  sudo ./pki.py root gencert",
+    "root gencert":
+        "Initialize the Intermediate CA, on the Intermediate CA host:\n"
+        "  sudo ./pki.py intermediate init",
+    "intermediate init":
+        "Generate the Intermediate CA key and CSR:\n"
+        "  sudo ./pki.py intermediate gencsr",
+    "intermediate gencsr":
+        f"Copy {PKI_DIR / 'csr' / 'intermediate-ca.csr'} to the Root CA host "
+        "yourself; nothing is transferred automatically.\n"
+        "Then, on the Root CA host:\n"
+        "  sudo ./pki.py root sign <CSR>",
+    "root sign":
+        f"Copy {PKI_DIR / 'certs' / 'intermediate-ca.crt'} and the Root CA "
+        f"certificate ({PKI_DIR / 'certs' / 'ca.crt'}) to the Intermediate "
+        f"CA host yourself, into {PKI_DIR / 'certs'}/.\n"
+        "Nothing is transferred or installed automatically. Then, on the "
+        "Intermediate CA host, check the chain:\n"
+        "  sudo ./pki.py verify",
+    "intermediate sign":
+        f"Copy {PKI_DIR / 'certs' / 'endentity.crt'} to the Endentity host "
+        "yourself, with the Root and Intermediate CA certificates; "
+        "nothing is transferred automatically.\n"
+        "Then, on the Endentity host:\n"
+        "  sudo ./pki.py verify",
+    "endentity init":
+        "Generate the server key and CSR:\n"
+        "  sudo ./pki.py endentity gencsr",
+    "endentity gencsr":
+        f"Copy {ENDENTITY_CSR} to the Intermediate CA host yourself; "
+        "nothing is transferred automatically.\n"
+        "Then, on the Intermediate CA host:\n"
+        "  sudo ./pki.py intermediate sign <CSR>",
+}
+
+# operation -> (title, functions, ((openssl subcommand and flags, purpose)...))
+TRACES = {
+    "root gencert": (
+        "Root CA key and certificate generation",
+        (generate_root_cert, generate_encrypted_key),
+        ((("genpkey",),
+          "creates the Root CA RSA-4096 private key, encrypted with the "
+          "passphrase you typed."),
+         (("req", "-x509"),
+          "builds the Root CA certificate and signs it with its own key "
+          "(self-signed), using the v3_ca extensions of the configuration.")),
+    ),
+    "intermediate gencsr": (
+        "Intermediate CA CSR generation",
+        (generate_intermediate_csr, generate_encrypted_key),
+        ((("genpkey",),
+          "creates the Intermediate CA RSA-4096 private key, encrypted "
+          "with the passphrase you typed."),
+         (("req", "-new"),
+          "creates a certificate signing request: the public key and "
+          "subject, signed with the private key to prove possession.")),
+    ),
+    "root sign": (
+        "Intermediate CA certificate signing (by the Root CA)",
+        (sign_intermediate_csr, verify_csr),
+        ((("req", "-verify"),
+          "checks that the CSR signature is valid before anything is "
+          "signed."),
+         (("ca", "-extensions"),
+          "issues the certificate signed by the Root CA key, applies the "
+          "v3_intermediate_ca extensions (CA:TRUE) and records it in the "
+          "CA database.")),
+    ),
+    "endentity gencsr": (
+        "Endentity key and CSR generation",
+        (generate_endentity_csr, generate_encrypted_key),
+        ((("genpkey",),
+          "creates the server RSA-4096 private key, encrypted with the "
+          "passphrase you typed."),
+         (("req", "-new"),
+          "creates the server CSR with its IP SAN; the key never leaves "
+          "this host.")),
+    ),
+    "intermediate sign": (
+        "Endentity certificate signing (by the Intermediate CA)",
+        (sign_endentity_csr, verify_csr),
+        ((("req", "-verify"),
+          "checks that the CSR signature is valid before anything is "
+          "signed."),
+         (("ca", "-extensions"),
+          "issues the certificate signed by the Intermediate CA key, "
+          "applies the server_cert extensions and records it in the CA "
+          "database.")),
+    ),
+    "verify": (
+        "PKI verification (read-only)",
+        (verify_environment, check_chain, check_csr, check_certificate_file),
+        ((("verify",),
+          "builds the chain from a certificate up to the Root CA and "
+          "checks signatures and validity dates."),
+         (("req", "-verify"),
+          "checks the self-signature of a CSR."),
+         (("x509",),
+          "reads certificate fields without modifying anything.")),
+    ),
+}
+
+
+def source_range(function):
+    try:
+        lines, start = inspect.getsourcelines(function)
+        name = Path(inspect.getsourcefile(function)).name
+    except (OSError, TypeError):
+        return "source not available"
+    return f"{name}, lines {start}-{start + len(lines) - 1}"
+
+
+def format_command(command, indent="  ", width=78):
+    tokens = [part if part == REDACTED else shlex.quote(part)
+              for part in redact_command(command)]
+    lines, line = [], ""
+    for token in tokens:
+        if line and len(indent) + len(line) + len(token) + 3 > width:
+            lines.append(line + " \\")
+            line = "  " + token
+        else:
+            line = f"{line} {token}" if line else token
+    lines.append(line)
+    return "\n".join(indent + text for text in lines)
+
+
+def wrap(text, indent="  "):
+    return textwrap.fill(text, width=78, initial_indent=indent,
+                         subsequent_indent=indent + "  ")
+
+
+def recorded_command(matcher):
+    """First successfully executed openssl command matching the matcher."""
+    subcommand, *flags = matcher
+    for command, returncode in EXECUTED_OPENSSL:
+        if (returncode == 0 and len(command) > 1 and command[1] == subcommand
+                and all(flag in command for flag in flags)):
+            return command
+    return None
+
+
+def print_trace(operation, details):
+    title, functions, steps = TRACES[operation]
+    print(f"Operation: {title}")
+    for label, value in (details or {}).items():
+        print(f"  {label}: {value}")
+
+    print("\nPython implementation:")
+    for function in functions:
+        print(f"  Function: {function.__name__}()")
+        print(f"  Source  : {source_range(function)}")
+
+    print("\nOpenSSL:")
+    shown = []
+    for matcher, purpose in steps:
+        command = recorded_command(matcher)
+        if command:
+            shown.append((command, matcher, purpose))
+            print(format_command(command))
+    if not shown:
+        print("  (no OpenSSL command was recorded)")
+    elif any(Path(part).name.startswith(".") for command, _, _ in shown
+             for part in command if "/" in part):
+        print(wrap("Files starting with '.' are temporary; they are renamed "
+                   "into place once OpenSSL has succeeded."))
+
+    if shown:
+        print("\nPurpose:")
+        for command, matcher, purpose in shown:
+            print(wrap(f"{' '.join(matcher)}: {purpose}"))
+
+
+def show_operation_result(operation, success, details=None):
+    """Print the trace and next-step hint after a successful operation.
+
+    Failures print nothing here: the handler already reported the error.
+    """
+    if not success:
+        return
+
+    trace = operation in TRACES
+    hint = NEXT_STEPS.get(operation)
+    if not trace and not hint:
+        return
+
+    print("\n" + "-" * 60)
+    if trace:
+        print_trace(operation, details)
+    if hint:
+        print(("\n" if trace else "") + "Next step:")
+        for line in hint.splitlines():
+            if line.startswith("  "):
+                print("  " + line)
+            else:
+                print(textwrap.fill(line, width=78, initial_indent="  ",
+                                    subsequent_indent="  "))
 
 
 # (role, action) -> handler taking the parsed args.
@@ -1989,15 +2474,21 @@ COMMANDS = {
 def main():
     args = build_parser().parse_args()
 
-    if args.role == "check":
-        return check_environment()
+    if args.role == "show":
+        return show_environment()
 
     if args.role == "verify":
-        return verify_environment()
+        code = verify_environment()
+        show_operation_result("verify", code == 0)
+        return code
 
     handler = COMMANDS.get((args.role, args.action))
     if handler:
-        return handler(args)
+        code = handler(args)
+        details = {"CSR": args.csr} if hasattr(args, "csr") else None
+        show_operation_result(f"{args.role} {args.action}", code == 0,
+                              details)
+        return code
 
     err(f"{args.role} {args.action} is not implemented yet.")
     return 1
