@@ -645,7 +645,8 @@ def generate_root_cert(force=False, yes=False):
 
 
 FALLBACK_DIR = "/tmp"
-HOST_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+HOST_PATTERN = re.compile(
+    r"(?:[A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def ssh(host, command):
@@ -653,43 +654,60 @@ def ssh(host, command):
                           capture_output=True, text=True)
 
 
-def remote_dir(host, config, subdir, default_base=None):
-    """Return (directory, error): <dir>/<subdir> on the recipient, or /tmp.
+def remote_priv(host):
+    """Return (prefix, error): how to run privileged commands on the host.
+
+    '' when the SSH user is root, 'sudo -n ' with passwordless sudo, None
+    when neither is available. error is set only if SSH itself fails.
+    """
+    result = ssh(host, "id -u")
+    if result.returncode != 0:
+        return None, (f"cannot connect to {host} over SSH: "
+                      f"{result.stderr.strip()}")
+    if result.stdout.strip() == "0":
+        return "", None
+    if ssh(host, "sudo -n true").returncode == 0:
+        return "sudo -n ", None
+    return None, None
+
+
+def remote_dir(host, priv, config, subdir, default_base=None):
+    """Return the recipient's <dir>/<subdir> if writable there, else /tmp.
 
     'dir' is read from the recipient's configuration file over SSH.
     """
-    result = ssh(
-        host,
-        "sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
-        f"{shlex.quote(str(config))} | head -n 1",
-    )
-    if result.returncode == 255:
-        return None, (f"cannot connect to {host} over SSH: "
-                      f"{result.stderr.strip()}")
+    if priv is not None:
+        result = ssh(
+            host,
+            f"{priv}sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
+            f"{shlex.quote(str(config))} | head -n 1",
+        )
+        base = result.stdout.strip().split("#")[0].strip()
+        if not re.fullmatch(r"/[\w./-]+", base):
+            base = default_base
 
-    base = result.stdout.strip().split("#")[0].strip()
-    if not re.fullmatch(r"/[\w./-]+", base):
-        base = default_base
+        if base:
+            directory = f"{base.rstrip('/')}/{subdir}"
+            quoted = shlex.quote(directory)
+            if ssh(host, f"{priv}test -d {quoted} && "
+                         f"{priv}test -w {quoted}").returncode == 0:
+                return directory
 
-    if base:
-        directory = f"{base.rstrip('/')}/{subdir}"
-        if ssh(host, f"test -d {shlex.quote(directory)}").returncode == 0:
-            return directory, None
-
-    print(f"Recipient directory unavailable; using {FALLBACK_DIR}. "
+    print(f"Recipient directory unavailable or not writable (SSH user is "
+          f"not root and has no passwordless sudo?); using {FALLBACK_DIR}. "
           "Move the file into place on the recipient.")
-    return FALLBACK_DIR, None
+    return FALLBACK_DIR
 
 
 def prepare_transfer(host, filename, config, subdir, force, yes,
                      default_base=None):
-    """Check the recipient before any work. Return the remote path or None."""
+    """Check the recipient before any work. Return the target or None."""
     if not HOST_PATTERN.fullmatch(host):
         err(f"invalid host name: {host!r}")
         return None
 
     try:
-        socket.gethostbyname(host)
+        socket.gethostbyname(host.rpartition("@")[2])
     except OSError:
         err(f"cannot resolve {host} (add it to /etc/hosts).")
         return None
@@ -699,37 +717,75 @@ def prepare_transfer(host, filename, config, subdir, force, yes,
             err(f"{tool} is not installed.")
             return None
 
-    directory, error = remote_dir(host, config, subdir, default_base)
+    priv, error = remote_priv(host)
     if error:
         err(error)
         return None
 
-    remote_path = f"{directory}/{filename}"
-    exists = ssh(host, f"test -e {shlex.quote(remote_path)}")
-    if exists.returncode == 255:
-        err(f"cannot connect to {host} over SSH: {exists.stderr.strip()}")
-        return None
+    directory = remote_dir(host, priv, config, subdir, default_base)
+    run = priv if directory != FALLBACK_DIR else ""
+    path = f"{directory}/{filename}"
 
-    if exists.returncode == 0:
+    if ssh(host, f"{run}test -e {shlex.quote(path)}").returncode == 0:
         if not force:
-            err(f"refusing to overwrite {host}:{remote_path}. "
+            err(f"refusing to overwrite {host}:{path}. "
                 "Use --force to replace it.")
             return None
-        if not confirm_overwrite([f"{host}:{remote_path}"], yes):
+        if not confirm_overwrite([f"{host}:{path}"], yes):
             return None
 
-    return remote_path
+    return {"host": host, "dir": directory, "path": path, "run": run}
 
 
-def send_file(path, host, remote_path, verb):
-    """Send one CSR or certificate (never a private key)."""
-    result = subprocess.run(["scp", str(path), f"{host}:{remote_path}"])
-    if result.returncode != 0:
-        err(f"transfer to {host} failed (exit code {result.returncode}). "
-            f"The file was {verb} and is available locally: {path}")
+def install_command(tmp, directory, name, run):
+    """Remote command that puts the uploaded file in place."""
+    quote = shlex.quote
+    final = f"{directory}/{name}"
+    if directory == FALLBACK_DIR:
+        return f"chmod 0644 {quote(tmp)} && mv -f {quote(tmp)} {quote(final)}"
+
+    part = f"{directory}/.{name}.part"
+    inner = (f"install -m 0644 -o root -g root {quote(tmp)} {quote(part)} "
+             f"&& mv -f {quote(part)} {quote(final)} "
+             f"|| {{ rm -f {quote(part)}; false; }}")
+    return f"{run}sh -c {quote(inner)}"
+
+
+def send_file(path, target, verb):
+    """Send one CSR or certificate (never a private key).
+
+    The file is uploaded to a temporary name as the SSH user, then
+    installed with root ownership and renamed into place, so the
+    destination never holds a partial file.
+    """
+    host = target["host"]
+    local_note = f"The file was {verb} and is available locally: {path}"
+
+    made = ssh(host, f"mktemp {FALLBACK_DIR}/.pki-lab-XXXXXX")
+    if made.returncode != 0:
+        err(f"cannot create a temporary file on {host}: "
+            f"{made.stderr.strip()}. {local_note}")
         return 1
+    tmp = made.stdout.strip()
 
-    print(f"Sent: {host}:{remote_path}")
+    try:
+        copy = subprocess.run(["scp", str(path), f"{host}:{tmp}"])
+        if copy.returncode != 0:
+            err(f"transfer to {host} failed (exit code {copy.returncode}). "
+                f"{local_note}")
+            return 1
+
+        name = target["path"].rpartition("/")[2]
+        result = ssh(host, install_command(tmp, target["dir"], name,
+                                           target["run"]))
+        if result.returncode != 0:
+            err(f"installation on {host} failed: {result.stderr.strip()}. "
+                f"{local_note}")
+            return 1
+    finally:
+        ssh(host, f"rm -f {shlex.quote(tmp)}")
+
+    print(f"Installed: {host}:{target['path']}")
     return 0
 
 
@@ -787,12 +843,12 @@ def sign_intermediate_csr(csr, force=False, yes=False, send_to=None):
         print("Note: --force replaces the file only; existing CA database "
               "entries are kept and nothing is revoked.")
 
-    remote_path = None
+    target = None
     if send_to:
-        remote_path = prepare_transfer(
+        target = prepare_transfer(
             send_to, output_path.name,
             INTERMEDIATE_CONFIG_DIR / "openssl.cnf", "certs", force, yes)
-        if remote_path is None:
+        if target is None:
             return 1
 
     temps = []
@@ -828,8 +884,8 @@ def sign_intermediate_csr(csr, force=False, yes=False, send_to=None):
 
         print("Intermediate CA certificate issued.")
         print(f"Certificate : {output_path}")
-        if remote_path:
-            return send_file(output_path, send_to, remote_path, "issued")
+        if target:
+            return send_file(output_path, target, "issued")
         return 0
 
     return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
@@ -996,12 +1052,12 @@ def generate_intermediate_csr(force=False, yes=False, send_to=None):
             print(f"Warning: {cert_path} was issued for the old key and "
                   "will no longer match the new one.")
 
-    remote_path = None
+    target = None
     if send_to:
-        remote_path = prepare_transfer(
+        target = prepare_transfer(
             send_to, csr_path.name, CONFIG_DIR / "openssl.cnf", "csr",
             force, yes)
-        if remote_path is None:
+        if target is None:
             return 1
 
     temps = []
@@ -1056,8 +1112,8 @@ def generate_intermediate_csr(force=False, yes=False, send_to=None):
         print("Intermediate CA key and CSR generated successfully.")
         print(f"Private key : {key_path}")
         print(f"CSR         : {csr_path}")
-        if remote_path:
-            return send_file(csr_path, send_to, remote_path, "generated")
+        if target:
+            return send_file(csr_path, target, "generated")
         return 0
 
     return run_guarded(build, "OpenSSL command failed",
@@ -1151,12 +1207,12 @@ def sign_endentity_csr(csr, force=False, yes=False, send_to=None):
         print("Note: --force replaces the file only; existing CA database "
               "entries are kept and nothing is revoked.")
 
-    remote_path = None
+    target = None
     if send_to:
-        remote_path = prepare_transfer(
+        target = prepare_transfer(
             send_to, output_path.name, ENDENTITY_CONFIG_DIR / "role.conf",
             "certs", force, yes, default_base=str(PKI_DIR))
-        if remote_path is None:
+        if target is None:
             return 1
 
     temps = []
@@ -1203,8 +1259,8 @@ def sign_endentity_csr(csr, force=False, yes=False, send_to=None):
 
         print("Endentity certificate issued.")
         print(f"Certificate : {output_path}")
-        if remote_path:
-            return send_file(output_path, send_to, remote_path, "issued")
+        if target:
+            return send_file(output_path, target, "issued")
         return 0
 
     return run_guarded(sign, "OpenSSL signing failed", "signing CSR", temps)
@@ -1421,12 +1477,12 @@ def generate_endentity_csr(force=False, yes=False, send_to=None):
         print(f"Warning: the endentity IP is still the example value "
               f"({EXAMPLE_ENDENTITY_IP}).")
 
-    remote_path = None
+    target = None
     if send_to:
-        remote_path = prepare_transfer(
+        target = prepare_transfer(
             send_to, ENDENTITY_CSR.name,
             INTERMEDIATE_CONFIG_DIR / "openssl.cnf", "csr", force, yes)
-        if remote_path is None:
+        if target is None:
             return 1
 
     temps = []
@@ -1484,9 +1540,8 @@ def generate_endentity_csr(force=False, yes=False, send_to=None):
         print("Endentity key and CSR generated successfully.")
         print(f"Private key : {ENDENTITY_KEY}")
         print(f"CSR         : {ENDENTITY_CSR}")
-        if remote_path:
-            return send_file(ENDENTITY_CSR, send_to, remote_path,
-                             "generated")
+        if target:
+            return send_file(ENDENTITY_CSR, target, "generated")
         return 0
 
     return run_guarded(build, "OpenSSL command failed",
