@@ -1,0 +1,13 @@
+# Surcharge de développement, à utiliser avec compose.yaml :
+#   docker compose -f docker/compose.yaml -f docker/compose.dev.yaml ...
+# Désactive uniquement le système de fichiers en lecture seule.
+
+services:
+  root-ca:
+    read_only: false
+  intermediate-ca:
+    read_only: false
+  www-server:
+    read_only: false
+  client:
+    read_only: false
