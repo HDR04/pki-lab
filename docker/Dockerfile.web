@@ -1,0 +1,13 @@
+FROM pki-lab:dev
+
+# Nginx for the www-server demo (CA containers stay minimal)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends nginx curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    rm -f /etc/nginx/sites-enabled/default && \
+    mkdir -p /etc/nginx/ssl /var/www/pki-demo
+
+COPY docker/nginx/pki-demo.conf /etc/nginx/conf.d/pki-demo.conf
+COPY docker/nginx/index.html /var/www/pki-demo/index.html
+COPY docker/nginx/start-nginx.sh /usr/local/bin/start-nginx
+RUN chmod +x /usr/local/bin/start-nginx
