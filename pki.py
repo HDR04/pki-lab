@@ -1422,6 +1422,485 @@ def uninstall_endentity(yes=False):
 
 
 # --------------------------------------------------------------------------
+# Verification
+# --------------------------------------------------------------------------
+# Read-only checks: nothing here modifies certificates, keys or CA databases.
+# Missing optional material is a WARN; failed cryptographic or certificate
+# profile checks are a FAIL. Service-level checks (Nginx, remote HTTPS
+# clients) are deliberately out of scope.
+
+# Where the Root and Intermediate certificates are looked for when a chain
+# has to be verified.
+VERIFY_CERT_DIRS = (PKI_DIR / "certs", Path("/etc/nginx/ssl"))
+ROOT_CERT_NAMES = ("ca.crt", "root-ca.crt")
+INTERMEDIATE_CERT_NAMES = ("intermediate-ca.crt",)
+TRUST_HINT = "looked in /root/pki/certs and /etc/nginx/ssl"
+
+
+class VerifyReport:
+    """Colorized verification output and summary."""
+
+    COLORS = {
+        "PASS": "\033[32m",
+        "FAIL": "\033[31m",
+        "WARN": "\033[33m",
+        "INFO": "\033[36m",
+        "RESET": "\033[0m",
+    }
+
+    def __init__(self):
+        self.counts = {"PASS": 0, "FAIL": 0, "WARN": 0, "INFO": 0}
+        self.color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+    def emit(self, status, message):
+        self.counts[status] += 1
+        label = f"[{status}]"
+        if self.color:
+            label = f"{self.COLORS[status]}{label}{self.COLORS['RESET']}"
+        print(f"{label} {message}")
+
+    def pass_(self, message):
+        self.emit("PASS", message)
+
+    def fail(self, message):
+        self.emit("FAIL", message)
+
+    def warn(self, message):
+        self.emit("WARN", message)
+
+    def info(self, message):
+        self.emit("INFO", message)
+
+    def section(self, title):
+        print(f"\n{title}")
+        print("-" * len(title))
+
+    def summary(self):
+        counts = self.counts
+        print(f"\nSummary: {counts['PASS']} passed, {counts['WARN']} "
+              f"warning(s), {counts['FAIL']} failed")
+        return 1 if counts["FAIL"] else 0
+
+
+def openssl_output(command):
+    """Run a read-only openssl command. Return (stdout, error)."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except OSError as error:
+        return None, str(error)
+
+    if result.returncode != 0:
+        lines = [line.strip() for line in
+                 (result.stderr + "\n" + result.stdout).splitlines()
+                 if line.strip()]
+        # Prefer OpenSSL's explicit "error ..." line over context lines.
+        detail = next((line for line in lines if "error" in line.lower()),
+                      lines[0] if lines else f"exit code {result.returncode}")
+        return None, detail
+
+    return result.stdout, None
+
+
+def find_cert(names):
+    """Return the first regular, non-symlink certificate found, or None."""
+    for directory in VERIFY_CERT_DIRS:
+        for name in names:
+            path = directory / name
+            if path.is_file() and not path.is_symlink():
+                return path
+    return None
+
+
+def certificate_is_current(cert):
+    """Check that a certificate has not expired."""
+    _, error = openssl_output([
+        "openssl", "x509", "-in", str(cert),
+        "-noout", "-checkend", "0",
+    ])
+    return error is None
+
+
+def check_certificate_validity(report, label, cert):
+    if certificate_is_current(cert):
+        report.pass_(f"{label}: certificate has not expired")
+        return True
+
+    report.fail(f"{label}: certificate has expired")
+    return False
+
+
+def check_certificate_file(report, label, cert):
+    """Return the certificate's text form, or None after reporting a FAIL."""
+    if cert.is_symlink():
+        report.fail(f"{label}: refusing to use symlink: {cert}")
+        return None
+
+    text, error = openssl_output(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-text"])
+    if error:
+        report.fail(f"{label}: not a readable X.509 certificate ({error})")
+        return None
+
+    report.pass_(f"{label}: valid X.509 certificate ({cert})")
+    return text
+
+
+def check_ca_profile(report, label, text):
+    if "CA:TRUE" in text:
+        report.pass_(f"{label}: basicConstraints CA:TRUE")
+    else:
+        report.fail(f"{label}: basicConstraints is not CA:TRUE")
+
+    for usage in ("Certificate Sign", "CRL Sign"):
+        if usage in text:
+            report.pass_(f"{label}: keyUsage includes {usage}")
+        else:
+            report.fail(f"{label}: keyUsage is missing {usage}")
+
+
+# TLS-server specific: the extended key usage is serverAuth.
+def check_leaf_profile(report, label, text):
+    if "CA:TRUE" in text:
+        report.fail(f"{label}: must not be a CA (basicConstraints CA:TRUE)")
+    else:
+        report.pass_(f"{label}: not a CA")
+
+    if "TLS Web Server Authentication" in text:
+        report.pass_(f"{label}: extendedKeyUsage includes serverAuth")
+    else:
+        report.fail(f"{label}: extendedKeyUsage is missing serverAuth")
+
+
+def check_chain(report, label, cert, root, intermediate=None):
+    """Verify cert against the Root (and optional Intermediate) certificate.
+
+    openssl verify also checks the notBefore/notAfter validity period of
+    every certificate in the chain.
+    """
+    command = ["openssl", "verify", "-CAfile", str(root)]
+    if intermediate is not None:
+        command += ["-untrusted", str(intermediate)]
+    command.append(str(cert))
+
+    _, error = openssl_output(command)
+    if error:
+        report.fail(f"{label}: chain verification failed ({error})")
+        return False
+
+    report.pass_(f"{label}: chain verifies against {root.name}")
+    return True
+
+
+def read_index(path):
+    """Return ([(status, serial_int)], error) from an OpenSSL index.txt."""
+    records = []
+    try:
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            fields = line.split("\t")
+            if len(fields) < 4:
+                return None, f"malformed line in {path}"
+            records.append((fields[0], int(fields[3], 16)))
+    except (OSError, ValueError) as error:
+        return None, f"{path}: {error}"
+    return records, None
+
+
+def check_issuance_record(report, label, cert, database):
+    """Check the CA database: issued serial, its status and the counter."""
+    out, error = openssl_output(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-serial"])
+    try:
+        if error:
+            raise ValueError(error)
+        serial = int(out.strip().partition("=")[2], 16)
+    except ValueError as problem:
+        report.fail(f"{label}: cannot read serial number ({problem})")
+        return
+
+    records, error = read_index(database / "index.txt")
+    if error:
+        report.fail(f"{label}: CA database unreadable ({error})")
+        return
+
+    statuses = [status for status, number in records if number == serial]
+    if not statuses:
+        report.fail(f"{label}: serial {serial:X} has no record in the CA "
+                    "database")
+    elif statuses[0] == "V":
+        report.pass_(f"{label}: serial {serial:X} is recorded as valid")
+    else:
+        report.fail(f"{label}: serial {serial:X} has status "
+                    f"{statuses[0]!r} in the CA database (expected 'V')")
+
+    try:
+        next_serial = int((database / "serial").read_text().strip(), 16)
+    except (OSError, ValueError) as problem:
+        report.fail(f"{label}: CA serial counter unreadable ({problem})")
+        return
+
+    if next_serial > serial:
+        report.pass_(f"{label}: next serial counter ({next_serial:X}) is "
+                     "ahead of the issued serial")
+    else:
+        report.fail(f"{label}: next serial counter ({next_serial:X}) is not "
+                    f"ahead of the issued serial ({serial:X})")
+
+
+def check_key_file(report, label, path, required):
+    """Check presence, permissions and encryption of a private key file."""
+    if path.is_symlink():
+        report.fail(f"{label}: refusing to use symlink: {path}")
+        return
+
+    if not path.is_file():
+        message = f"{label}: not present ({path})"
+        report.fail(message) if required else report.warn(message)
+        return
+
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError as error:
+        report.fail(f"{label}: unreadable ({error})")
+        return
+
+    if mode & 0o077:
+        report.fail(f"{label}: insecure permissions {oct(mode)} (want 0o600)")
+    else:
+        report.pass_(f"{label}: permissions {oct(mode)}")
+
+    if lines and "ENCRYPTED" in lines[0]:
+        report.pass_(f"{label}: passphrase-protected")
+    else:
+        report.warn(f"{label}: does not look passphrase-protected")
+
+
+def check_csr(report, label, csr):
+    if csr.is_symlink():
+        report.fail(f"{label}: refusing to use symlink: {csr}")
+        return
+    if verify_csr(csr).returncode == 0:
+        report.pass_(f"{label}: CSR signature is valid")
+    else:
+        report.fail(f"{label}: CSR signature is invalid")
+
+
+def check_csr_matches_cert(report, label, csr, cert):
+    """The CSR and the certificate must carry the same public key."""
+    csr_key, error = openssl_output(
+        ["openssl", "req", "-in", str(csr), "-noout", "-pubkey"])
+    cert_key, error2 = openssl_output(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-pubkey"])
+
+    if error or error2:
+        report.fail(f"{label}: cannot compare public keys "
+                    f"({error or error2})")
+    elif csr_key == cert_key:
+        report.pass_(f"{label}: certificate matches the CSR public key")
+    else:
+        report.fail(f"{label}: certificate does not match the CSR public key")
+
+
+# TLS-server specific: an end-entity server certificate is identified by IP.
+def check_leaf_certificate(report, label, cert, root, intermediate,
+                           expected_ip=None):
+    text = check_certificate_file(report, label, cert)
+    if text is None:
+        return
+
+    check_certificate_validity(report, label, cert)
+    check_leaf_profile(report, label, text)
+
+    sans = parse_san_ips(text)
+    if expected_ip is not None:
+        if expected_ip in sans:
+            report.pass_(f"{label}: IP SAN {expected_ip} present")
+        else:
+            report.fail(f"{label}: IP SAN {expected_ip} missing")
+    elif sans:
+        report.pass_(f"{label}: IP SAN "
+                     + ", ".join(sorted(map(str, sans))))
+    else:
+        report.fail(f"{label}: no IP SAN present")
+
+    if root is None:
+        report.warn(f"{label}: Root CA certificate not found "
+                    f"({TRUST_HINT}); chain not verified")
+    elif intermediate is None:
+        report.warn(f"{label}: Intermediate CA certificate not found "
+                    f"({TRUST_HINT}); chain not verified")
+    else:
+        check_chain(report, label, cert, root, intermediate)
+
+
+def verify_root(report):
+    report.section("Root CA")
+
+    problem = (validate_root_workspace()
+               or role_problem(CONFIG_DIR / "role.conf", "root"))
+    if problem:
+        report.fail(f"workspace: {problem}")
+        return
+    report.pass_("workspace layout, permissions and role configuration")
+
+    cert = PKI_DIR / "certs" / "ca.crt"
+    key = PKI_DIR / "private" / "ca.key"
+    issued = PKI_DIR / "certs" / "intermediate-ca.crt"
+
+    check_key_file(report, "Root CA key", key, required=cert.is_file())
+
+    if not cert.is_file():
+        report.warn(f"Root CA certificate not generated yet ({cert}); "
+                    "run 'root gencert'")
+        return
+
+    text = check_certificate_file(report, "Root CA", cert)
+    if text:
+        check_certificate_validity(report, "Root CA", cert)
+        check_ca_profile(report, "Root CA", text)
+        check_chain(report, "Root CA (self-signed)", cert, cert)
+    report.info("Root CA key/certificate match not checked "
+                "(key is passphrase-protected)")
+
+    if not issued.is_file():
+        report.warn("Intermediate CA certificate not issued yet; "
+                    "run 'root sign'")
+        return
+
+    text = check_certificate_file(report, "Intermediate CA", issued)
+    if text:
+        check_certificate_validity(report, "Intermediate CA", issued)
+        check_ca_profile(report, "Intermediate CA", text)
+        check_chain(report, "Intermediate CA", issued, cert)
+        check_issuance_record(report, "Intermediate CA", issued,
+                              PKI_DIR / "database")
+
+
+def verify_intermediate(report):
+    report.section("Intermediate CA")
+
+    problem = (validate_intermediate_workspace()
+               or role_problem(INTERMEDIATE_CONFIG_DIR / "role.conf",
+                               "intermediate"))
+    if problem:
+        report.fail(f"workspace: {problem}")
+        return
+    report.pass_("workspace layout, permissions and role configuration")
+
+    key = PKI_DIR / "private" / "intermediate-ca.key"
+    csr = PKI_DIR / "csr" / "intermediate-ca.csr"
+    cert = PKI_DIR / "certs" / "intermediate-ca.crt"
+    leaf = PKI_DIR / "certs" / "endentity.crt"
+    root = find_cert(ROOT_CERT_NAMES)
+
+    check_key_file(report, "Intermediate CA key", key,
+                   required=cert.is_file())
+
+    if csr.is_file():
+        check_csr(report, "Intermediate CA", csr)
+    else:
+        report.info("no Intermediate CA CSR on file")
+
+    if not cert.is_file():
+        report.warn(f"Intermediate CA certificate not installed ({cert}); "
+                    "run 'root sign' on the Root CA and copy it here")
+    else:
+        text = check_certificate_file(report, "Intermediate CA", cert)
+        if text:
+            check_certificate_validity(report, "Intermediate CA", cert)
+            check_ca_profile(report, "Intermediate CA", text)
+            if root is None:
+                report.warn("Intermediate CA: Root CA certificate not found "
+                            f"({TRUST_HINT}); chain not verified")
+            else:
+                check_chain(report, "Intermediate CA", cert, root)
+            if csr.is_file():
+                check_csr_matches_cert(report, "Intermediate CA", csr, cert)
+
+    if not leaf.is_file():
+        report.warn(f"no endentity certificate issued yet ({leaf})")
+        return
+
+    check_leaf_certificate(report, "Endentity certificate", leaf, root,
+                           cert if cert.is_file() else None)
+    check_issuance_record(report, "Endentity certificate", leaf,
+                          PKI_DIR / "database")
+
+
+def verify_endentity(report):
+    report.section("Endentity")
+
+    ip, problem = (None, validate_endentity_workspace())
+    if not problem:
+        ip, problem = load_endentity_config(CONFIGS["endentity"])
+    if problem:
+        report.fail(f"workspace: {problem}")
+        return
+    report.pass_("workspace layout, permissions and role configuration")
+
+    if ip == EXAMPLE_ENDENTITY_IP:
+        report.warn(f"configured IP is still the example value ({ip})")
+
+    root = find_cert(ROOT_CERT_NAMES)
+    intermediate = find_cert(INTERMEDIATE_CERT_NAMES)
+
+    check_key_file(report, "Endentity key", ENDENTITY_KEY,
+                   required=ENDENTITY_CRT.is_file())
+
+    if ENDENTITY_CSR.is_file():
+        check_csr(report, "Endentity", ENDENTITY_CSR)
+    else:
+        report.info("no endentity CSR on file")
+
+    if not ENDENTITY_CRT.is_file():
+        report.warn(f"endentity certificate not installed ({ENDENTITY_CRT})")
+        return
+
+    check_leaf_certificate(report, "Endentity certificate", ENDENTITY_CRT,
+                           root, intermediate, expected_ip=ip)
+    if ENDENTITY_CSR.is_file():
+        check_csr_matches_cert(report, "Endentity certificate",
+                               ENDENTITY_CSR, ENDENTITY_CRT)
+
+
+def verify_environment():
+    if not require_root():
+        return 1
+
+    role, source, error = detect_role()
+    report = VerifyReport()
+
+    print("PKI Verification")
+    print("================")
+    print(f"Hostname : {socket.gethostname()}")
+    print(f"Role     : {role or 'unknown'} ({source or 'n/a'})")
+
+    verifiers = {
+        "root": verify_root,
+        "intermediate": verify_intermediate,
+        "endentity": verify_endentity,
+    }
+
+    if error:
+        report.fail(error)
+    elif role not in verifiers:
+        report.fail("no PKI role detected on this host; "
+                    "run '<role> init' first")
+    else:
+        try:
+            verifiers[role](report)
+        except OSError as problem:
+            report.fail(f"I/O error during verification: {problem}")
+        except KeyboardInterrupt:
+            print("\nVerification interrupted.", file=sys.stderr)
+            return 1
+
+    return report.summary()
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1470,11 +1949,6 @@ def build_parser():
 
         for name, help_text in actions:
             command = commands.add_parser(name, help=help_text)
-            if (role, name) == ("root", "sign"):
-                command.add_argument(
-                    "csr", metavar="CSR",
-                    help="path to the Intermediate CA certificate request",
-                )
             if (role, name) in (("root", "sign"), ("intermediate", "sign")):
                 command.add_argument(
                     "csr", metavar="CSR",
@@ -1484,6 +1958,12 @@ def build_parser():
 
     check = roles.add_parser("check", help="Check current CA environment")
     add_common_options(check)
+
+    verify = roles.add_parser(
+        "verify",
+        help="Verify the local PKI certificates and CA database",
+    )
+    add_common_options(verify)
 
     return parser
 
@@ -1511,6 +1991,9 @@ def main():
 
     if args.role == "check":
         return check_environment()
+
+    if args.role == "verify":
+        return verify_environment()
 
     handler = COMMANDS.get((args.role, args.action))
     if handler:
