@@ -694,35 +694,62 @@ def remote_priv(host):
     return None, None
 
 
+def ssh_lost(result, host, action):
+    """Error text if SSH itself failed (exit code 255), else None."""
+    if result.returncode == 255:
+        return f"SSH to {host} failed while {action}: {result.stderr.strip()}"
+    return None
+
+
 def remote_dir(host, priv, config, subdir, default_base=None):
-    """Return (directory, problem) for the recipient's <dir>/<subdir>.
+    """Return (directory, problem, error) for the recipient's <dir>/<subdir>.
 
     'dir' is read from the recipient's configuration file over SSH.
-    problem is None when directory is usable; otherwise it says why /tmp
-    must be used, and directory is the intended location (None if unknown).
+    error is set when SSH fails or the configuration cannot be read: the
+    caller must stop, since that is not the same as a missing directory.
+    Otherwise problem is None when directory is usable, or says why /tmp
+    must be used (directory is then the intended location, None if unknown).
     """
     if priv is None:
         return None, ("the SSH user on the recipient is not root and has no "
-                      "passwordless sudo")
+                      "passwordless sudo"), None
 
-    result = ssh(
-        host,
-        f"{priv}sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
-        f"{shlex.quote(str(config))} | head -n 1",
-    )
-    base = result.stdout.strip().split("#")[0].strip()
+    quoted_config = shlex.quote(str(config))
+    script = shlex.quote("/^[[:space:]]*dir[[:space:]]*=/"
+                         "{s/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p;q;}")
+    result = ssh(host, f"{priv}sed -n {script} {quoted_config}")
+
+    base = ""
+    if result.returncode == 0:
+        base = result.stdout.strip().split("#")[0].strip()
+    else:
+        lost = ssh_lost(result, host, f"reading {config}")
+        if lost:
+            return None, None, lost
+        exists = ssh(host, f"{priv}test -e {quoted_config}")
+        lost = ssh_lost(exists, host, f"looking for {config}")
+        if lost:
+            return None, None, lost
+        if exists.returncode == 0:
+            return None, None, (f"cannot read {host}:{config}: "
+                                f"{result.stderr.strip()}")
+        # The configuration file really is absent: same as no 'dir' setting.
+
     if not re.fullmatch(r"/[\w./-]+", base):
         base = default_base
     if not base:
-        return None, f"no 'dir' setting could be read from {host}:{config}"
+        return None, f"no 'dir' setting could be read from {host}:{config}", None
 
     directory = f"{base.rstrip('/')}/{subdir}"
     quoted = shlex.quote(directory)
-    if ssh(host, f"{priv}test -d {quoted} && "
-                 f"{priv}test -w {quoted}").returncode != 0:
+    check = ssh(host, f"{priv}test -d {quoted} && {priv}test -w {quoted}")
+    lost = ssh_lost(check, host, f"checking {directory}")
+    if lost:
+        return None, None, lost
+    if check.returncode != 0:
         return directory, (f"{directory} does not exist or is not writable "
-                           f"on {host}")
-    return directory, None
+                           f"on {host}"), None
+    return directory, None, None
 
 
 def prepare_transfer(host, filename, config, subdir, force, yes,
@@ -747,7 +774,11 @@ def prepare_transfer(host, filename, config, subdir, force, yes,
         err(error)
         return None
 
-    intended, problem = remote_dir(host, priv, config, subdir, default_base)
+    intended, problem, error = remote_dir(host, priv, config, subdir,
+                                          default_base)
+    if error:
+        err(error)
+        return None
     fallback = problem is not None
     directory = FALLBACK_DIR if fallback else intended
     run = "" if fallback else priv
@@ -827,6 +858,10 @@ def send_file(path, target, verb):
             f"{made.stderr.strip()}. {local_note}")
         return 1
     tmp = made.stdout.strip()
+    if not tmp.startswith(f"{FALLBACK_DIR}/.pki-lab-"):
+        err(f"{host} returned no usable temporary file name "
+            f"({tmp!r}). {local_note}")
+        return 1
 
     try:
         copy = subprocess.run(["scp", *SSH_OPTIONS, str(path),
