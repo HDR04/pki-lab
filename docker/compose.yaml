@@ -69,7 +69,10 @@ services:
 
 
   www-server:
-    image: pki-lab:dev
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.web
+    image: pki-lab-web:dev
     container_name: pki-www-server
     hostname: www-server
     restart: unless-stopped
@@ -79,6 +82,8 @@ services:
       - CHOWN
       - DAC_OVERRIDE
       - FOWNER
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
