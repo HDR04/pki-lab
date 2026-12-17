@@ -3,6 +3,7 @@
 import argparse
 import configparser
 import errno
+import hashlib
 import inspect
 import ipaddress
 import os
@@ -645,13 +646,34 @@ def generate_root_cert(force=False, yes=False):
 
 
 FALLBACK_DIR = "/tmp"
-HOST_PATTERN = re.compile(
-    r"(?:[A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*")
+ALLOWED_HOSTS = ("root-ca", "intermediate-ca", "server", "client")
+HOSTS_FILE = Path("/etc/hosts")
+# Never prompt and never hang: key-based SSH login is required.
+SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 
 
 def ssh(host, command):
-    return subprocess.run(["ssh", host, command],
+    return subprocess.run(["ssh", *SSH_OPTIONS, host, command],
                           capture_output=True, text=True)
+
+
+def hosts_file_address(host):
+    """Return the IP address /etc/hosts gives to host, or None."""
+    try:
+        lines = HOSTS_FILE.read_text().splitlines()
+    except OSError:
+        return None
+
+    for line in lines:
+        fields = line.split("#", 1)[0].split()
+        if len(fields) < 2 or host.lower() not in (
+                name.lower() for name in fields[1:]):
+            continue
+        try:
+            return ipaddress.ip_address(fields[0])
+        except ValueError:
+            continue
+    return None
 
 
 def remote_priv(host):
@@ -662,7 +684,8 @@ def remote_priv(host):
     """
     result = ssh(host, "id -u")
     if result.returncode != 0:
-        return None, (f"cannot connect to {host} over SSH: "
+        return None, (f"cannot connect to {host} over SSH (key-based login "
+                      f"is required, no password prompt): "
                       f"{result.stderr.strip()}")
     if result.stdout.strip() == "0":
         return "", None
@@ -672,44 +695,46 @@ def remote_priv(host):
 
 
 def remote_dir(host, priv, config, subdir, default_base=None):
-    """Return the recipient's <dir>/<subdir> if writable there, else /tmp.
+    """Return (directory, problem) for the recipient's <dir>/<subdir>.
 
     'dir' is read from the recipient's configuration file over SSH.
+    problem is None when directory is usable; otherwise it says why /tmp
+    must be used, and directory is the intended location (None if unknown).
     """
-    if priv is not None:
-        result = ssh(
-            host,
-            f"{priv}sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
-            f"{shlex.quote(str(config))} | head -n 1",
-        )
-        base = result.stdout.strip().split("#")[0].strip()
-        if not re.fullmatch(r"/[\w./-]+", base):
-            base = default_base
+    if priv is None:
+        return None, ("the SSH user on the recipient is not root and has no "
+                      "passwordless sudo")
 
-        if base:
-            directory = f"{base.rstrip('/')}/{subdir}"
-            quoted = shlex.quote(directory)
-            if ssh(host, f"{priv}test -d {quoted} && "
-                         f"{priv}test -w {quoted}").returncode == 0:
-                return directory
+    result = ssh(
+        host,
+        f"{priv}sed -n 's/^[[:space:]]*dir[[:space:]]*=[[:space:]]*//p' "
+        f"{shlex.quote(str(config))} | head -n 1",
+    )
+    base = result.stdout.strip().split("#")[0].strip()
+    if not re.fullmatch(r"/[\w./-]+", base):
+        base = default_base
+    if not base:
+        return None, f"no 'dir' setting could be read from {host}:{config}"
 
-    print(f"Recipient directory unavailable or not writable (SSH user is "
-          f"not root and has no passwordless sudo?); using {FALLBACK_DIR}. "
-          "Move the file into place on the recipient.")
-    return FALLBACK_DIR
+    directory = f"{base.rstrip('/')}/{subdir}"
+    quoted = shlex.quote(directory)
+    if ssh(host, f"{priv}test -d {quoted} && "
+                 f"{priv}test -w {quoted}").returncode != 0:
+        return directory, (f"{directory} does not exist or is not writable "
+                           f"on {host}")
+    return directory, None
 
 
 def prepare_transfer(host, filename, config, subdir, force, yes,
                      default_base=None):
     """Check the recipient before any work. Return the target or None."""
-    if not HOST_PATTERN.fullmatch(host):
-        err(f"invalid host name: {host!r}")
+    if host not in ALLOWED_HOSTS:
+        err(f"invalid host {host!r}; use one of: {', '.join(ALLOWED_HOSTS)}.")
         return None
 
-    try:
-        socket.gethostbyname(host.rpartition("@")[2])
-    except OSError:
-        err(f"cannot resolve {host} (add it to /etc/hosts).")
+    if hosts_file_address(host) is None:
+        err(f"{host} is not in {HOSTS_FILE}; add a line such as "
+            f"'<ip-address> {host}'.")
         return None
 
     for tool in ("ssh", "scp"):
@@ -722,11 +747,24 @@ def prepare_transfer(host, filename, config, subdir, force, yes,
         err(error)
         return None
 
-    directory = remote_dir(host, priv, config, subdir, default_base)
-    run = priv if directory != FALLBACK_DIR else ""
+    intended, problem = remote_dir(host, priv, config, subdir, default_base)
+    fallback = problem is not None
+    directory = FALLBACK_DIR if fallback else intended
+    run = "" if fallback else priv
     path = f"{directory}/{filename}"
 
-    if ssh(host, f"{run}test -e {shlex.quote(path)}").returncode == 0:
+    if fallback:
+        print(f"Warning: {problem}. The file will be placed in "
+              f"{FALLBACK_DIR} and must be moved into place manually.")
+
+    quoted = shlex.quote(path)
+    if ssh(host, f"{run}test -e {quoted} || "
+                 f"{run}test -L {quoted}").returncode == 0:
+        if ssh(host, f"{run}test -f {quoted} && "
+                     f"! {run}test -L {quoted}").returncode != 0:
+            err(f"{host}:{path} exists and is not a regular file; "
+                "refusing to replace it.")
+            return None
         if not force:
             err(f"refusing to overwrite {host}:{path}. "
                 "Use --force to replace it.")
@@ -734,7 +772,9 @@ def prepare_transfer(host, filename, config, subdir, force, yes,
         if not confirm_overwrite([f"{host}:{path}"], yes):
             return None
 
-    return {"host": host, "dir": directory, "path": path, "run": run}
+    return {"host": host, "dir": directory, "path": path, "run": run,
+            "fallback": fallback,
+            "intended": f"{intended}/{filename}" if intended else None}
 
 
 def install_command(tmp, directory, name, run):
@@ -751,15 +791,35 @@ def install_command(tmp, directory, name, run):
     return f"{run}sh -c {quote(inner)}"
 
 
+def remote_sha256(host, run, path):
+    """SHA-256 of a remote file, or None if it cannot be read."""
+    result = ssh(host, f"{run}sha256sum {shlex.quote(path)}")
+    fields = result.stdout.split()
+    if result.returncode != 0 or not fields:
+        return None
+    return fields[0]
+
+
 def send_file(path, target, verb):
     """Send one CSR or certificate (never a private key).
 
-    The file is uploaded to a temporary name as the SSH user, then
-    installed with root ownership and renamed into place, so the
+    The file is uploaded to a temporary name as the SSH user, checked,
+    then installed with root ownership and renamed into place, so the
     destination never holds a partial file.
     """
     host = target["host"]
     local_note = f"The file was {verb} and is available locally: {path}"
+
+    try:
+        data = Path(path).read_bytes()
+        in_private_dir = (PKI_DIR / "private") in Path(path).resolve().parents
+    except OSError as error:
+        err(f"cannot read {path}: {error}")
+        return 1
+    if Path(path).suffix == ".key" or in_private_dir or b"PRIVATE KEY" in data:
+        err(f"refusing to send a private key: {path}")
+        return 1
+    expected = hashlib.sha256(data).hexdigest()
 
     made = ssh(host, f"mktemp {FALLBACK_DIR}/.pki-lab-XXXXXX")
     if made.returncode != 0:
@@ -769,10 +829,16 @@ def send_file(path, target, verb):
     tmp = made.stdout.strip()
 
     try:
-        copy = subprocess.run(["scp", str(path), f"{host}:{tmp}"])
+        copy = subprocess.run(["scp", *SSH_OPTIONS, str(path),
+                               f"{host}:{tmp}"])
         if copy.returncode != 0:
             err(f"transfer to {host} failed (exit code {copy.returncode}). "
                 f"{local_note}")
+            return 1
+
+        if remote_sha256(host, "", tmp) != expected:
+            err(f"the file uploaded to {host} is incomplete or corrupted "
+                f"(checksum mismatch). {local_note}")
             return 1
 
         name = target["path"].rpartition("/")[2]
@@ -782,10 +848,22 @@ def send_file(path, target, verb):
             err(f"installation on {host} failed: {result.stderr.strip()}. "
                 f"{local_note}")
             return 1
+
+        if remote_sha256(host, target["run"], target["path"]) != expected:
+            err(f"{host}:{target['path']} is missing or does not match the "
+                f"local file after installation. {local_note}")
+            return 1
     finally:
         ssh(host, f"rm -f {shlex.quote(tmp)}")
 
-    print(f"Installed: {host}:{target['path']}")
+    if target["fallback"]:
+        place = target["intended"] or (
+            "the certificate/CSR directory of the PKI workspace")
+        print(f"Copied: {host}:{target['path']}")
+        print(f"Warning: NOT installed in the configured directory. Manual "
+              f"placement required: move it to {place} on {host}.")
+    else:
+        print(f"Installed: {host}:{target['path']}")
     return 0
 
 
@@ -2425,7 +2503,10 @@ def build_parser():
             if name in ("gencsr", "sign"):
                 command.add_argument(
                     "-s", "--send-to", metavar="HOST",
-                    help="send the result to HOST over SSH/SCP",
+                    choices=ALLOWED_HOSTS,
+                    help="send the result to HOST over SSH/SCP "
+                         f"({', '.join(ALLOWED_HOSTS)}); "
+                         "HOST must be listed in /etc/hosts",
                 )
             add_common_options(command)
 
