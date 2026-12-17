@@ -56,8 +56,9 @@ PRIVATE_DIRS = (PKI_DIR, PKI_DIR / "private", PKI_DIR / "database")
 
 EXECUTED_OPENSSL = []
 REDACTED = "<redacted>"
-SECRET_FLAGS = {"-pass", "-passin", "-passout", "-passwd", "-password",
-                "-srvpass", "-keypass", "-certpass"}
+SECRET_FLAGS = {"pass", "passin", "passout", "passwd", "password",
+                "srvpass", "keypass", "certpass"}
+SECRET_PREFIXES = ("pass:", "env:", "fd:", "file:")
 
 
 def run_openssl(command, check=False, **kwargs):
@@ -72,14 +73,19 @@ def run_openssl(command, check=False, **kwargs):
 
 
 def redact_command(command):
+    """Hide password values: '-passin X', '-passin=X' and '--passin=X'."""
     redacted, hide = [], False
     for part in command:
-        if hide or part.startswith(("pass:", "env:", "fd:")):
+        flag, equals, _ = part.partition("=")
+        is_secret_flag = flag.startswith("-") and flag.lstrip("-") in SECRET_FLAGS
+        if hide or part.startswith(SECRET_PREFIXES):
             redacted.append(REDACTED)
             hide = False
+        elif is_secret_flag and equals:
+            redacted.append(f"{flag}={REDACTED}")
         else:
             redacted.append(part)
-            hide = part in SECRET_FLAGS
+            hide = is_secret_flag
     return redacted
 
 
@@ -2368,7 +2374,7 @@ def source_range(function):
 
 
 def format_command(command, indent="  ", width=78):
-    tokens = [part if part == REDACTED else shlex.quote(part)
+    tokens = [part if REDACTED in part else shlex.quote(part)
               for part in redact_command(command)]
     lines, line = [], ""
     for token in tokens:
@@ -2473,6 +2479,7 @@ COMMANDS = {
 
 def main():
     args = build_parser().parse_args()
+    EXECUTED_OPENSSL.clear()
 
     if args.role == "show":
         return show_environment()
