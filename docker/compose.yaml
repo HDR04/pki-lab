@@ -62,6 +62,7 @@ services:
       - exchange-certs:/exchange/certs:ro
       - exchange-server-csr:/exchange/server-csr:ro
       - exchange-server-certs:/exchange/server-certs
+      - exchange-crl:/exchange/crl
     networks:
       pki-network:
         ipv4_address: 192.168.57.20
@@ -96,6 +97,7 @@ services:
       - exchange-certs:/exchange/certs:ro
       - exchange-server-csr:/exchange/server-csr
       - exchange-server-certs:/exchange/server-certs:ro
+      - exchange-crl:/exchange/crl:ro
       - endentity-pki:/root/pki
       - endentity-config:/etc/pki-lab/endentity
     networks:
@@ -119,6 +121,7 @@ services:
     tty: true
     volumes:
       - exchange-certs:/exchange/certs:ro
+      - exchange-crl:/exchange/crl:ro
     networks:
       pki-network:
         ipv4_address: 192.168.57.40
@@ -131,6 +134,7 @@ volumes:
   exchange-csr:
   exchange-certs:
   exchange-server-csr:
+  exchange-crl:
   exchange-server-certs:
   endentity-pki:
   endentity-config:

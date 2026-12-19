@@ -40,6 +40,8 @@ Usage (rôle détecté : $ROLE)
   pki-exchange send-certs [CERT]    publier des certificats (root-ca, intermediate-ca)
   pki-exchange get-csr              lister/contrôler les CSR reçues (root-ca, intermediate-ca)
   pki-exchange get-certs            récupérer les certificats (intermediate-ca, www-server, client)
+  pki-exchange send-crl             envoyer crl (intermediate-ca)
+  pki-exchange get-crl              récupérer crl (www-server, client)
 EOF
   exit 1
 }
@@ -97,6 +99,14 @@ case "${1:-}:$ROLE" in
     need /exchange/certs/ca.crt
     echo "Le client utilise directement /exchange/certs/ca.crt (-CAfile)"
     openssl x509 -in /exchange/certs/ca.crt -noout -subject -fingerprint -sha256 ;;
+
+  send-crl:intermediate-ca)
+    copy "$PKI/crl/intermediate-ca.crl" /exchange/crl ;;
+  get-crl:www-server|get-crl:client)
+    need /exchange/crl/intermediate-ca.crl
+    openssl crl -in /exchange/crl/intermediate-ca.crl -noout -issuer -nextupdate
+    openssl crl -in /exchange/crl/intermediate-ca.crl \
+      -CAfile /exchange/certs/intermediate-ca.crt -noout -verify ;;
 
   *) usage ;;
 esac
