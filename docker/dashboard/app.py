@@ -465,14 +465,22 @@ def check_card(check: Check, show_output: bool = True) -> None:
     st.markdown(
         f'<div class="callout {kind}"><div class="t">'
         f'<span class="badge {status}">{status}</span> {esc(check.name)}</div>'
-        f'<div class="d"><b>Vérifie :</b> {esc(check.what)}<br>'
-        f'<b>Pourquoi :</b> {esc(check.why)}<br><b>Attendu :</b> {esc(check.expect)}</div></div>',
+        f'<div class="d">{esc(check.what)}</div></div>',
         unsafe_allow_html=True)
+    if check.shown:
+        cmd = check.shown
+    elif isinstance(check.cmd, str):
+        cmd = check.cmd if check.svc == "host" else f"# dans {check.svc}
+{check.cmd}"
+    else:
+        cmd = "# fonction Python (voir le code)"
+    st.code(cmd, language="bash")
+    st.caption(f"Attendu : {check.expect}")
     if result and show_output and not st.session_state.get("presentation"):
-        with st.expander(f"Commande et sortie brute — {result.duration_ms} ms"):
-            cmd = check.shown or (f"[{check.svc}] {check.cmd}" if isinstance(check.cmd, str) else "[fonction Python]")
-            st.code(cmd, language="bash")
+        with st.expander(f"Pourquoi et sortie brute ({result.duration_ms} ms)"):
+            st.markdown(f"**Pourquoi :** {check.why}")
             st.code(result.output or "(vide)")
+
 
 
 def category_block(category: str, show_goal: bool = True) -> None:
